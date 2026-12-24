@@ -50,8 +50,9 @@ impl UiConsole {
                     "status": "ok",
                     "data": report,
                 });
-                if let Ok(json) = serde_json::to_string_pretty(&envelope) {
-                    println!("{json}");
+                match serde_json::to_string_pretty(&envelope) {
+                    Ok(json) => println!("{json}"),
+                    Err(e) => eprintln!("Failed to serialize JSON report: {e}"),
                 }
             }
         }
@@ -75,8 +76,9 @@ impl UiConsole {
                     "code": err.code(),
                     "message": err.to_string(),
                 });
-                if let Ok(json) = serde_json::to_string_pretty(&envelope) {
-                    println!("{json}");
+                match serde_json::to_string_pretty(&envelope) {
+                    Ok(json) => println!("{json}"),
+                    Err(e) => eprintln!("Failed to serialize JSON report: {e}"),
                 }
             }
         }
@@ -138,7 +140,7 @@ impl KeyValueTable {
             .load_style(UTF8_FULL.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic);
         for (k, v) in &self.rows {
-            table.add_row(vec![
+            table.add_row([
                 Cell::new(k).fg(Color::Cyan),
                 Cell::new(v).fg(Color::Green),
             ]);

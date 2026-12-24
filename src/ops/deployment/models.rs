@@ -13,7 +13,6 @@ pub const TRANSACTION_FORMAT_VERSION: u32 = 2;
 pub const RELEASE_MANIFEST_FILENAME: &str = "release-manifest.json";
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const REQUIREMENTS_LOCK_FILENAME: &str = "requirements.lock";
-pub const TRANSACTION_FILENAME: &str = "transaction.json";
 pub const VERSIONS_DIRNAME: &str = "versions";
 pub const STAGING_DIRNAME: &str = "staging";
 pub const TX_JOURNAL_DIRNAME: &str = "tx";

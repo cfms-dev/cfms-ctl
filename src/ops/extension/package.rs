@@ -35,7 +35,6 @@ pub struct VerifiedExtensionPackage {
     pub package_sha256: String,
     pub manifest: InstalledExtension,
     pub member_count: usize,
-    pub declared_uncompressed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +77,7 @@ impl OpenedExtensionPackage {
     ) -> Result<Self> {
         let expected_digest = expected_sha256.map(normalize_expected_sha256).transpose()?;
 
-        let meta = fs::metadata(package_path).map_err(|err| {
+        let meta = fs::symlink_metadata(package_path).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 CfmsError::ArchiveIntegrity(format!(
                     "Extension package '{}' does not exist",
@@ -88,6 +87,12 @@ impl OpenedExtensionPackage {
                 CfmsError::Io(err)
             }
         })?;
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(CfmsError::ArchiveIntegrity(format!(
+                "Extension package '{}' cannot be a symlink or reparse point",
+                package_path.display()
+            )));
+        }
         if !meta.is_file() {
             return Err(CfmsError::ArchiveIntegrity(format!(
                 "Extension package '{}' must be a regular file",
@@ -275,7 +280,6 @@ impl OpenedExtensionPackage {
                 package_sha256: actual_digest,
                 manifest,
                 member_count,
-                declared_uncompressed_bytes: declared_total,
             },
             backend: OpenedArchiveBackend::Zip(archive),
             members,
@@ -524,7 +528,6 @@ impl OpenedExtensionPackage {
                 package_sha256: actual_digest,
                 manifest,
                 member_count,
-                declared_uncompressed_bytes: declared_total,
             },
             backend: OpenedArchiveBackend::TarGz(file),
             members,
@@ -1543,31 +1546,7 @@ fn ensure_extensions_root_safe(extensions_root: &Path) -> Result<()> {
 }
 
 fn ensure_safe_directory_tree(base: &Path, rel: &Path) -> Result<()> {
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(CfmsError::Extension(format!(
-                        "Refusing to traverse symlinked staging directory '{}'",
-                        cur.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(CfmsError::ArchiveIntegrity(format!(
-                        "Staging path conflict: '{}' already exists as non-directory",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
-            }
-            Err(err) => return Err(CfmsError::Io(err)),
-        }
-    }
-    Ok(())
+    crate::core::ensure_safe_directory_chain(base, rel)
 }
 
 #[cfg(unix)]

@@ -13,7 +13,6 @@ use std::path::Path;
 
 use ruff_python_ast::{self as ast, Expr, Operator, Stmt};
 use ruff_python_parser::parse_module;
-use serde::Serialize;
 
 use crate::core::error::{CfmsError, Result};
 use crate::core::paths::WorkspacePaths;
@@ -74,8 +73,7 @@ const BUILTIN_SYSOP_PERMISSIONS: &[&str] = &[
 ];
 
 /// Provenance of the resolved default group permission table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultsSource {
     JsonOverride,
     StaticAst,

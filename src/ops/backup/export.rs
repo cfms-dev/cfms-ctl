@@ -10,7 +10,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use bytes::Bytes;
-use chrono::Utc;
+use crate::core::time::{now_compact_utc_filename, now_rfc3339_utc};
 use dialoguer::{Confirm, Input, MultiSelect};
 use futures_util::StreamExt;
 use indicatif::ProgressBar;
@@ -202,13 +202,13 @@ async fn execute_export_locked(
         HashSet::new()
     };
 
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = now_rfc3339_utc();
     let component_names = options.selection.component_names();
 
     let master_key = generate_backup_key();
     let encoded_key = encode_backup_key_base31(&master_key);
 
-    let parent_dir = archive_parent_dir(&options.output_path)?;
+    let parent_dir = archive_parent_dir(&options.output_path);
     std::fs::create_dir_all(parent_dir)?;
     let temp_archive = tempfile::Builder::new()
         .prefix(".cfms-backup-")
@@ -463,9 +463,10 @@ async fn stream_node_hierarchy<W: Write>(
             _ => batch_nodes.len() >= NODE_BATCH_SIZE,
         };
         if should_flush && !batch_nodes.is_empty() {
+            let batch_len = batch_nodes.len() as u64;
             flush_hierarchy_batch(
                 pool,
-                &batch_nodes,
+                std::mem::take(&mut batch_nodes),
                 &batch_ids,
                 &folder_cols,
                 &doc_cols,
@@ -477,8 +478,7 @@ async fn stream_node_hierarchy<W: Write>(
                 &mut docs_count,
             )
             .await?;
-            node_rows_exported += batch_nodes.len() as u64;
-            batch_nodes.clear();
+            node_rows_exported += batch_len;
             batch_ids.clear();
         }
         current_depth = Some(depth);
@@ -497,9 +497,10 @@ async fn stream_node_hierarchy<W: Write>(
     drop(stream);
 
     if !batch_nodes.is_empty() {
+        let batch_len = batch_nodes.len() as u64;
         flush_hierarchy_batch(
             pool,
-            &batch_nodes,
+            std::mem::take(&mut batch_nodes),
             &batch_ids,
             &folder_cols,
             &doc_cols,
@@ -511,7 +512,7 @@ async fn stream_node_hierarchy<W: Write>(
             &mut docs_count,
         )
         .await?;
-        node_rows_exported += batch_nodes.len() as u64;
+        node_rows_exported += batch_len;
     }
 
     if node_rows_exported != expected_node_count {
@@ -547,7 +548,7 @@ async fn stream_node_hierarchy<W: Write>(
 #[allow(clippy::too_many_arguments)]
 async fn flush_hierarchy_batch<W: Write>(
     pool: &DbPool,
-    node_rows: &[Vec<SqlValue>],
+    node_rows: Vec<Vec<SqlValue>>,
     node_ids: &[String],
     folder_cols: &[TransferColumn],
     doc_cols: &[TransferColumn],
@@ -558,7 +559,7 @@ async fn flush_hierarchy_batch<W: Write>(
     folders_count: &mut u64,
     docs_count: &mut u64,
 ) -> Result<()> {
-    for row in node_rows {
+    for row in &node_rows {
         hash_canonical_row(nodes_hasher, row)?;
     }
     writer.write_table_row_batch("nodes", backup_rows_from_sql(node_rows)?)?;
@@ -569,7 +570,7 @@ async fn flush_hierarchy_batch<W: Write>(
             hash_canonical_row(folders_hasher, row)?;
         }
         *folders_count += folder_rows.len() as u64;
-        writer.write_table_row_batch("folders", backup_rows_from_sql(&folder_rows)?)?;
+        writer.write_table_row_batch("folders", backup_rows_from_sql(folder_rows)?)?;
     }
 
     let doc_rows = fetch_rows_by_str_ids(pool, "documents", doc_cols, node_ids).await?;
@@ -578,7 +579,7 @@ async fn flush_hierarchy_batch<W: Write>(
             hash_canonical_row(docs_hasher, row)?;
         }
         *docs_count += doc_rows.len() as u64;
-        writer.write_table_row_batch("documents", backup_rows_from_sql(&doc_rows)?)?;
+        writer.write_table_row_batch("documents", backup_rows_from_sql(doc_rows)?)?;
     }
 
     Ok(())
@@ -628,14 +629,16 @@ async fn stream_regular_table<W: Write>(
         batch.push(row);
 
         if batch.len() >= EXPORT_ROW_BATCH_SIZE {
-            writer.write_table_row_batch(table_name, backup_rows_from_sql(&batch)?)?;
-            batch.clear();
+            writer.write_table_row_batch(
+                table_name,
+                backup_rows_from_sql(std::mem::take(&mut batch))?,
+            )?;
         }
     }
     drop(stream);
 
     if !batch.is_empty() {
-        writer.write_table_row_batch(table_name, backup_rows_from_sql(&batch)?)?;
+        writer.write_table_row_batch(table_name, backup_rows_from_sql(batch)?)?;
     }
 
     let sha256 = hex::encode(hasher.finalize());
@@ -1058,7 +1061,7 @@ fn run_interactive_wizard() -> Result<ResolvedExportOptions> {
 
     let default_filename = format!(
         "cfms-backup-{}.confbak",
-        Utc::now().format("%Y%m%d-%H%M%S")
+        now_compact_utc_filename()
     );
     let output_str: String = Input::new()
         .with_prompt("Destination backup archive path (.confbak)")
@@ -1169,10 +1172,10 @@ fn extract_configuration_payload(
     })
 }
 
-fn archive_parent_dir(output_path: &Path) -> Result<&Path> {
+fn archive_parent_dir(output_path: &Path) -> &Path {
     match output_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => Ok(p),
-        _ => Ok(Path::new(".")),
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 

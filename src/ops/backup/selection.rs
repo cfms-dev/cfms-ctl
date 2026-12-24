@@ -94,6 +94,7 @@ impl From<BackupComponentArg> for BackupComponent {
 }
 
 /// Core runtime/ephemeral tables excluded from logical CFMS backups.
+#[cfg(test)]
 pub const EXCLUDED_RUNTIME_TABLES: &[&str] = &[
     "account_throttles",
     "file_tasks",
@@ -253,6 +254,7 @@ pub fn is_legacy_pre_cacl_schema(ir: &SchemaIr) -> bool {
 
 /// Compute the exact set of core + extension table names expected for a component selection
 /// against HEAD CACL (`a66108639ed7`).
+#[cfg(test)]
 #[must_use]
 pub fn expected_tables_for(
     components: &[BackupComponent],

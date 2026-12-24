@@ -1,10 +1,10 @@
 //! `cfms-ctl`: Standalone, high-performance, multi-database maintenance CLI for CFMS servers.
 //!
 //! # Architecture
-//! - [`cli`]: `clap` derive command and argument tree (`doctor`, `deployment`, `database`, `backup`, `config`, `extension`, `user`, `permission`, `audit`).
+//! - [`cli`]: `clap` derive command and argument tree (`doctor`, `deployment`, `database`, `backup`, `config`, `extension`, `user`, `permission`, `audit`, `self-update`).
 //! - [`core`]: Unified error contract, side-effect-free workspace path discovery, lossless `toml_edit` configuration management, cross-platform runtime lock (`server.lock`), and atomic file operations.
 //! - [`db`]: Multi-backend (`SQLite`, `MySQL`, `PostgreSQL`) connection pools, schema registry, live schema drift inspector, and cross-engine transfer types.
-//! - [`storage`]: Pluggable object storage trait (`StorageBackend`) and local filesystem backend.
+//! - [`storage`]: Pluggable object storage trait (`StorageBackend`), local filesystem backend, and S3-compatible object storage backend.
 //! - [`ops`]: Domain operation orchestrators and typed reports implementing [`ui::CommandReport`].
 //! - [`ui`]: Dual-mode (`Human` vs `Json`) console renderer, table builders, and interactive prompt guards.
 

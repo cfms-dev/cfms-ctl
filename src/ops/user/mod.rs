@@ -24,7 +24,7 @@ use crate::ops::user::auth_policy::{
 };
 use crate::ops::user::db::{
     DbExec, DbTx, OidcRow, PasswordRow, PublicKeyRow, SchemaPreflight, TotpRow, UserRow,
-    apply_policy_mutations, count_target_users, delete_totp_credentials_by_users,
+    apply_policy_mutations, count_all_users, delete_totp_credentials_by_users,
     fetch_all_user_ids, fetch_oidc_by_users, fetch_passwords_by_users, fetch_policies_by_users,
     fetch_public_keys_by_users, fetch_totp_candidate_user_ids, fetch_totps_by_users,
     fetch_user_by_username, fetch_users_by_ids, group_policies_by_user, insert_audit_entry,
@@ -35,7 +35,7 @@ use crate::ops::user::password::{
     PasswordPolicyConfig, generate_random_hex, hash_password_argon2id,
     read_explicit_password_input,
 };
-use crate::ui::{CommandReport, KeyValueTable, OutputFormat, UiConsole, confirm_or_abort};
+use crate::ui::{CommandReport, KeyValueTable, UiConsole, confirm_or_abort};
 
 const MAX_USERNAME_LEN: usize = 256;
 
@@ -193,8 +193,15 @@ async fn reset_password(ctx: &AppContext, args: UserResetPasswordArgs) -> Result
     validate_username(&args.username)?;
     let paths = ctx.resolve_paths()?;
     let config = ctx.load_config(&paths)?;
-    let pool = ctx.connect_db(&paths).await?;
-    let _preflight = preflight_user_schema(&pool).await?;
+    let db_cfg = config.database_config()?;
+    let pool = DbPool::connect(&db_cfg, &paths).await?;
+
+    let preflight = preflight_user_schema(&pool).await?;
+    let policy_cfg = PasswordPolicyConfig::load(&pool).await?;
+    let explicit_password = read_explicit_password_input(&args, &ctx.ui).await?;
+    if let Some(pw) = &explicit_password {
+        policy_cfg.validate(pw)?;
+    }
 
     let _lock = if args.dry_run {
         None
@@ -202,7 +209,17 @@ async fn reset_password(ctx: &AppContext, args: UserResetPasswordArgs) -> Result
         Some(ctx.acquire_server_lock(&paths, false)?)
     };
 
-    let report = reset_password_with_context(&paths, &config, &pool, args, &ctx.ui).await?;
+    let report = reset_password_inner(
+        &config,
+        &pool,
+        &preflight,
+        &policy_cfg,
+        explicit_password,
+        args,
+        &ctx.ui,
+    )
+    .await?;
+    pool.close().await;
     ctx.ui.render(&report);
     Ok(())
 }
@@ -213,15 +230,7 @@ async fn rotate_secrets(ctx: &AppContext, args: UserRotateSecretsArgs) -> Result
     }
 
     let paths = ctx.resolve_paths()?;
-    let _config = ctx.load_config(&paths)?;
     let pool = ctx.connect_db(&paths).await?;
-    let _preflight = preflight_user_schema(&pool).await?;
-
-    let _lock = if args.dry_run {
-        None
-    } else {
-        Some(ctx.acquire_server_lock(&paths, false)?)
-    };
 
     if !args.dry_run && args.username.is_none() {
         confirm_destructive(
@@ -231,7 +240,14 @@ async fn rotate_secrets(ctx: &AppContext, args: UserRotateSecretsArgs) -> Result
         )?;
     }
 
+    let _lock = if args.dry_run {
+        None
+    } else {
+        Some(ctx.acquire_server_lock(&paths, false)?)
+    };
+
     let report = rotate_secrets_with_context(&pool, args).await?;
+    pool.close().await;
     ctx.ui.render(&report);
     Ok(())
 }
@@ -241,14 +257,8 @@ async fn clear_totp(ctx: &AppContext, args: UserClearTotpArgs) -> Result<()> {
 
     let paths = ctx.resolve_paths()?;
     let config = ctx.load_config(&paths)?;
-    let pool = ctx.connect_db(&paths).await?;
-    let _preflight = preflight_user_schema(&pool).await?;
-
-    let _lock = if args.dry_run {
-        None
-    } else {
-        Some(ctx.acquire_server_lock(&paths, false)?)
-    };
+    let db_cfg = config.database_config()?;
+    let pool = DbPool::connect(&db_cfg, &paths).await?;
 
     if !args.dry_run && args.all_users {
         let prompt = if args.revoke_sessions {
@@ -259,19 +269,20 @@ async fn clear_totp(ctx: &AppContext, args: UserClearTotpArgs) -> Result<()> {
         confirm_destructive(&ctx.ui, prompt, ctx.global.yes)?;
     }
 
+    let _lock = if args.dry_run {
+        None
+    } else {
+        Some(ctx.acquire_server_lock(&paths, false)?)
+    };
+
     let report = clear_totp_with_context(&config, &pool, args).await?;
+    pool.close().await;
     ctx.ui.render(&report);
     Ok(())
 }
 
 fn confirm_destructive(ui: &UiConsole, prompt: &str, yes: bool) -> Result<()> {
-    if !yes && ui.format() == OutputFormat::Json {
-        return Err(CfmsError::InvalidArgument(
-            "Refusing interactive confirmation in JSON output mode; pass --yes to apply or --dry-run to preview"
-                .to_string(),
-        ));
-    }
-    confirm_or_abort(prompt, yes)
+    confirm_or_abort(prompt, yes, ui.format())
 }
 
 pub async fn reset_password_with_context(
@@ -283,14 +294,33 @@ pub async fn reset_password_with_context(
 ) -> Result<PasswordResetReport> {
     validate_username(&args.username)?;
     let preflight = preflight_user_schema(pool).await?;
-    let active_oidc_issuer = config.oidc_sso_issuer();
     let policy_cfg = PasswordPolicyConfig::load(pool).await?;
-    policy_cfg.ensure_consistent()?;
-
     let explicit_password = read_explicit_password_input(&args, ui).await?;
     if let Some(pw) = &explicit_password {
         policy_cfg.validate(pw)?;
     }
+    reset_password_inner(
+        config,
+        pool,
+        &preflight,
+        &policy_cfg,
+        explicit_password,
+        args,
+        ui,
+    )
+    .await
+}
+
+async fn reset_password_inner(
+    config: &ConfigDocument,
+    pool: &DbPool,
+    preflight: &SchemaPreflight,
+    policy_cfg: &PasswordPolicyConfig,
+    explicit_password: Option<zeroize::Zeroizing<String>>,
+    args: UserResetPasswordArgs,
+    ui: &UiConsole,
+) -> Result<PasswordResetReport> {
+    let active_oidc_issuer = config.oidc_sso_issuer();
 
     // Fast read-only pre-check before any heavy Argon2id hashing.
     let pre_user = fetch_user_by_username(&mut DbExec::Pool(pool), &args.username)
@@ -303,10 +333,9 @@ pub async fn reset_password_with_context(
         let mut exec = DbExec::Pool(pool);
         let state = load_single_user_auth_state(
             &mut exec,
-            &preflight,
+            preflight,
             &pre_user,
             active_oidc_issuer.as_deref(),
-            true,
         )
         .await?;
         let cred_id = state
@@ -373,10 +402,9 @@ pub async fn reset_password_with_context(
         let mut exec = DbExec::Tx(&mut tx);
         load_single_user_auth_state(
             &mut exec,
-            &preflight,
+            preflight,
             &locked_user,
             active_oidc_issuer.as_deref(),
-            true,
         )
         .await?
     };
@@ -490,7 +518,7 @@ pub async fn rotate_secrets_with_context(
                     })?;
                 1
             }
-            None => count_target_users(pool, None).await?,
+            None => count_all_users(pool).await?,
         };
         return Ok(RotateSecretsReport {
             scope,
@@ -678,15 +706,10 @@ async fn load_single_user_auth_state(
     preflight: &SchemaPreflight,
     user: &UserRow,
     active_oidc_issuer: Option<&str>,
-    include_totp: bool,
 ) -> Result<SingleUserAuthState> {
     let ids = [user.id];
     let passwords = fetch_passwords_by_users(exec, &ids).await?;
-    let totps = if include_totp {
-        fetch_totps_by_users(exec, &ids).await?
-    } else {
-        Vec::new()
-    };
+    let totps = fetch_totps_by_users(exec, &ids).await?;
     let public_keys = fetch_public_keys_by_users(exec, &ids).await?;
     let oidcs = load_oidc_by_users_if_present(exec, preflight, &ids).await?;
     let policy_rows = fetch_policies_by_users(exec, &ids).await?;
@@ -987,6 +1010,7 @@ mod tests {
     use crate::core::RuntimeLock;
     use crate::db::backend::DatabaseKind;
     use crate::db::schema::LATEST_SCHEMA_REVISION;
+    use crate::ui::OutputFormat;
     use crate::db::schema::ddl::{
         USER_OIDC_CREDENTIALS_TABLE, create_head_schema, execute_ddl_statements,
         set_alembic_version,

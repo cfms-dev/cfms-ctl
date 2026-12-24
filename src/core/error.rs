@@ -22,7 +22,6 @@ pub enum ErrorCode {
     DeploymentError,
     InvalidArgument,
     OperationAborted,
-    NotImplementedYet,
     SelfUpdateError,
     IoError,
 }
@@ -72,9 +71,6 @@ pub enum CfmsError {
     #[error("Operation aborted by operator")]
     OperationAborted,
 
-    #[error("Operation `{0}` is part of the scaffold and will be implemented in the next stage")]
-    NotImplementedYet(&'static str),
-
     #[error("Self-update failed: {0}")]
     SelfUpdate(String),
 
@@ -101,7 +97,6 @@ impl CfmsError {
             Self::Deployment(_) => ErrorCode::DeploymentError,
             Self::InvalidArgument(_) => ErrorCode::InvalidArgument,
             Self::OperationAborted => ErrorCode::OperationAborted,
-            Self::NotImplementedYet(_) => ErrorCode::NotImplementedYet,
             Self::SelfUpdate(_) => ErrorCode::SelfUpdateError,
             Self::Io(_) => ErrorCode::IoError,
         }
@@ -109,7 +104,7 @@ impl CfmsError {
 
     /// Exit code to return from `main`.
     #[must_use]
-    pub const fn exit_code(&self) -> i32 {
+    pub const fn exit_code(&self) -> u8 {
         match self {
             Self::OperationAborted => 130,
             Self::InvalidArgument(_) => 2,
@@ -121,12 +116,6 @@ impl CfmsError {
 impl From<sqlx::Error> for CfmsError {
     fn from(err: sqlx::Error) -> Self {
         Self::Database(err.to_string())
-    }
-}
-
-impl From<toml_edit::TomlError> for CfmsError {
-    fn from(err: toml_edit::TomlError) -> Self {
-        Self::Config(err.to_string())
     }
 }
 

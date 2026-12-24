@@ -32,7 +32,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             ui.render_error(&err);
-            ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1))
+            ExitCode::from(err.exit_code())
         }
     }
 }

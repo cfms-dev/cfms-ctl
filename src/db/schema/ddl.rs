@@ -60,12 +60,6 @@ impl From<ColumnType> for CanonicalType {
 }
 
 impl ColumnType {
-    /// Render the exact dialect DDL column type.
-    #[must_use]
-    pub fn ddl_type(self, kind: DatabaseKind) -> String {
-        CanonicalType::from(self).ddl_type(kind)
-    }
-
     #[must_use]
     pub const fn is_serial(self) -> bool {
         matches!(self, Self::Serial | Self::BigSerial)
@@ -77,19 +71,6 @@ impl ColumnType {
 pub enum DefaultClause {
     None,
     BooleanFalse,
-}
-
-impl DefaultClause {
-    #[must_use]
-    pub const fn render(self, kind: DatabaseKind) -> Option<&'static str> {
-        match (self, kind) {
-            (Self::None, _) => None,
-            (Self::BooleanFalse, DatabaseKind::Sqlite) => Some("DEFAULT 0"),
-            (Self::BooleanFalse, DatabaseKind::Mysql | DatabaseKind::Postgresql) => {
-                Some("DEFAULT false")
-            }
-        }
-    }
 }
 
 /// Column definition within a declarative schema table.
@@ -165,9 +146,7 @@ pub enum OnDelete {
 /// Foreign key constraint definition.
 #[derive(Debug, Clone, Copy)]
 pub struct ForeignKeyDef {
-    pub name_sqlite: &'static str,
-    pub name_mysql: &'static str,
-    pub name_postgres: &'static str,
+    pub name: &'static str,
     pub column: &'static str,
     pub ref_table: &'static str,
     pub ref_column: &'static str,
@@ -185,9 +164,7 @@ impl ForeignKeyDef {
         on_delete: OnDelete,
     ) -> Self {
         Self {
-            name_sqlite: name,
-            name_mysql: name,
-            name_postgres: name,
+            name,
             column,
             ref_table,
             ref_column,
@@ -204,9 +181,7 @@ impl ForeignKeyDef {
         on_delete: OnDelete,
     ) -> Self {
         Self {
-            name_sqlite: name,
-            name_mysql: name,
-            name_postgres: name,
+            name,
             column,
             ref_table,
             ref_column,
@@ -286,13 +261,6 @@ pub struct TableDef {
 }
 
 impl TableDef {
-    /// Columns that can be selected & inserted directly (excludes generated computed columns).
-    pub fn data_columns(&self) -> impl Iterator<Item = &'static ColumnDef> {
-        self.columns
-            .iter()
-            .filter(|col| col.generated_expr.is_none())
-    }
-
     /// Convert this static `TableDef` into an owned `TableIr`.
     #[must_use]
     pub fn to_ir(&self, ownership: TableOwnership) -> TableIr {
@@ -324,28 +292,19 @@ impl TableDef {
         let foreign_keys = self
             .foreign_keys
             .iter()
-            .map(|fk| {
-                let mut dialect_names = BTreeMap::new();
-                if fk.name_mysql != fk.name_sqlite {
-                    dialect_names.insert(DatabaseKind::Mysql, fk.name_mysql.to_string());
-                }
-                if fk.name_postgres != fk.name_sqlite {
-                    dialect_names.insert(DatabaseKind::Postgresql, fk.name_postgres.to_string());
-                }
-                ForeignKeyIr {
-                    name: Some(fk.name_sqlite.to_string()),
-                    dialect_names,
-                    columns: vec![fk.column.to_string()],
-                    ref_table: fk.ref_table.to_string(),
-                    ref_columns: vec![fk.ref_column.to_string()],
-                    on_delete: match fk.on_delete {
-                        OnDelete::Restrict => None,
-                        OnDelete::Cascade => Some(ReferentialAction::Cascade),
-                        OnDelete::SetNull => Some(ReferentialAction::SetNull),
-                    },
-                    on_update: None,
-                    defer_on_create: fk.cyclic_alter,
-                }
+            .map(|fk| ForeignKeyIr {
+                name: Some(fk.name.to_string()),
+                dialect_names: BTreeMap::new(),
+                columns: vec![fk.column.to_string()],
+                ref_table: fk.ref_table.to_string(),
+                ref_columns: vec![fk.ref_column.to_string()],
+                on_delete: match fk.on_delete {
+                    OnDelete::Restrict => None,
+                    OnDelete::Cascade => Some(ReferentialAction::Cascade),
+                    OnDelete::SetNull => Some(ReferentialAction::SetNull),
+                },
+                on_update: None,
+                defer_on_create: fk.cyclic_alter,
             })
             .collect();
 
@@ -454,7 +413,7 @@ fn split_top_level_commas(input: &str) -> Vec<String> {
     parts
 }
 
-/// Declarative definitions of all 40 core tables in topological dependency order.
+/// Declarative definitions of all 35 core tables in topological dependency order.
 pub const CORE_TABLES: &[TableDef] = &[
     TableDef {
         name: "files",

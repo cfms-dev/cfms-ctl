@@ -295,13 +295,6 @@ impl DependencyConstraint {
     }
 
     #[must_use]
-    pub fn raw(&self) -> &str {
-        match self {
-            Self::Minimum { raw, .. } | Self::Specifiers { raw, .. } => raw,
-        }
-    }
-
-    #[must_use]
     pub fn requirement_summary(&self) -> String {
         match self {
             Self::Minimum { raw, .. } => format!("{raw} or newer"),
@@ -326,17 +319,46 @@ fn parse_u64(digits: &str, full_input: &str) -> Result<u64> {
     })
 }
 
+const MAX_VERSION_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_regular_text_bounded(path: &Path, label: &str, notes: &mut Vec<String>) -> Result<Option<String>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            notes.push(format!("{label}: not found"));
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(CfmsError::Config(format!(
+                "Unable to inspect '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    if crate::core::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(CfmsError::Config(format!(
+            "Version source '{}' must be a regular file (not a symlink or directory)",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_VERSION_SOURCE_BYTES {
+        return Err(CfmsError::Config(format!(
+            "Version source '{}' exceeds the {MAX_VERSION_SOURCE_BYTES}-byte safety limit",
+            path.display()
+        )));
+    }
+    std::fs::read_to_string(path).map(Some).map_err(|e| {
+        CfmsError::Config(format!("Unable to read '{}': {e}", path.display()))
+    })
+}
+
 fn read_release_manifest_version(
     path: &Path,
     notes: &mut Vec<String>,
 ) -> Result<Option<CfmsServerVersion>> {
-    if !path.is_file() {
-        notes.push("release-manifest.json: not found".to_string());
+    let Some(raw) = read_regular_text_bounded(path, "release-manifest.json", notes)? else {
         return Ok(None);
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        CfmsError::Config(format!("Unable to read '{}': {e}", path.display()))
-    })?;
+    };
     let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         CfmsError::Config(format!("Invalid JSON in '{}': {e}", path.display()))
     })?;
@@ -367,13 +389,9 @@ fn read_constants_ast_version(
     path: &Path,
     notes: &mut Vec<String>,
 ) -> Result<Option<CfmsServerVersion>> {
-    if !path.is_file() {
-        notes.push("include/config/constants.py: not found".to_string());
+    let Some(src) = read_regular_text_bounded(path, "include/config/constants.py", notes)? else {
         return Ok(None);
-    }
-    let src = std::fs::read_to_string(path).map_err(|e| {
-        CfmsError::Config(format!("Unable to read '{}': {e}", path.display()))
-    })?;
+    };
     let parsed = parse_module(&src).map_err(|e| {
         CfmsError::Config(format!("Unable to parse '{}': {e}", path.display()))
     })?;
@@ -417,13 +435,9 @@ fn read_pyproject_version(
     path: &Path,
     notes: &mut Vec<String>,
 ) -> Result<Option<CfmsServerVersion>> {
-    if !path.is_file() {
-        notes.push("pyproject.toml: not found".to_string());
+    let Some(raw) = read_regular_text_bounded(path, "pyproject.toml", notes)? else {
         return Ok(None);
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        CfmsError::Config(format!("Unable to read '{}': {e}", path.display()))
-    })?;
+    };
     let doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
         CfmsError::Config(format!("Invalid TOML in '{}': {e}", path.display()))
     })?;

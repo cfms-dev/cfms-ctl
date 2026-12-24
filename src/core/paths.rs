@@ -201,7 +201,7 @@ impl WorkspacePaths {
 
     /// Ordered candidate locations checked when discovering named external schema/IR files.
     #[must_use]
-    pub fn named_schema_candidates(&self, filename: &str) -> [PathBuf; 3] {
+    fn named_schema_candidates(&self, filename: &str) -> [PathBuf; 3] {
         [
             self.server_root.join(filename),
             self.server_root

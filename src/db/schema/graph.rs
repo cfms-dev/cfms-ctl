@@ -14,7 +14,6 @@ use crate::db::schema::ir::{ForeignKeyIr, SchemaIr, TableIr};
 #[derive(Debug, Clone)]
 pub struct FkDependencyEdge {
     pub child_table: String,
-    pub parent_table: String,
     pub fk_name: String,
     pub columns: Vec<String>,
     pub nullable: bool,
@@ -77,7 +76,6 @@ pub fn plan_table_subset(
                 child_idx,
                 FkDependencyEdge {
                     child_table: child_name.clone(),
-                    parent_table: fk.ref_table.clone(),
                     fk_name,
                     columns: fk.columns.clone(),
                     nullable,

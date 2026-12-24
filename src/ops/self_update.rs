@@ -124,11 +124,27 @@ pub fn resolve_repo_coordinates() -> (String, String) {
 #[must_use]
 pub fn candidate_release_tags(requested: &str) -> Vec<String> {
     let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
     if let Some(stripped) = trimmed.strip_prefix('v') {
         vec![trimmed.to_owned(), stripped.to_owned()]
     } else {
         vec![format!("v{trimmed}"), trimmed.to_owned()]
     }
+}
+
+fn release_tag_from_release(release: &Release, pinned_tag: Option<&str>) -> String {
+    if let Some(tag) = pinned_tag {
+        return tag.to_owned();
+    }
+    if let Some(url) = release.release_notes_url()
+        && let Some((_, tag)) = url.rsplit_once("/tag/")
+        && !tag.is_empty()
+    {
+        return tag.to_owned();
+    }
+    format!("v{}", release.version().trim_start_matches('v'))
 }
 
 /// Select the primary downloadable `cargo-dist` archive asset for `bin_name` and `target`.
@@ -295,6 +311,14 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
     let target = get_target();
     let install_path = std::env::current_exe().ok();
 
+    if let Some(req) = args.version.as_deref()
+        && req.trim().is_empty()
+    {
+        return Err(CfmsError::InvalidArgument(
+            "`--version` must not be empty".to_owned(),
+        ));
+    }
+
     let (release, pinned_tag) = fetch_target_release(
         &owner,
         &repo,
@@ -370,6 +394,7 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
             asset.name()
         ),
         ctx.global.yes,
+        ctx.ui.format(),
     )?;
 
     let bin_path_in_archive = archive_bin_path_for_asset(
@@ -391,11 +416,14 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
         current_version
     };
 
+    let effective_tag = release_tag_from_release(&release, pinned_tag.as_deref());
+
     let mut builder = base_updater_builder(&owner, &repo, effective_current_version, target);
     builder
         .unattended()
         .show_download_progress(matches!(ctx.global.output, OutputFormat::Human))
         .bin_path_in_archive(bin_path_in_archive)
+        .release_tag(&effective_tag)
         .asset_matcher(move |assets| {
             assets
                 .iter()
@@ -403,11 +431,13 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
                 .cloned()
         });
 
-    if let Some(ref tag) = pinned_tag {
-        builder.release_tag(tag);
-    }
     if let Some(ref sum_asset) = checksum_asset {
         builder.checksum_from_asset(sum_asset);
+    } else {
+        ctx.ui.print_warning(&format!(
+            "Release v{target_version} does not publish a checksum sidecar asset for '{}'; proceeding without SHA-256 verification",
+            asset.name()
+        ));
     }
 
     let updater = builder

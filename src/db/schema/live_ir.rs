@@ -1121,20 +1121,39 @@ fn split_top_level_sql_items(input: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut start = 0usize;
-    let mut prev = '\0';
-    for (idx, ch) in input.char_indices() {
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some((_, '\''))) {
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                if matches!(chars.peek(), Some((_, '"'))) {
+                    chars.next();
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
         match ch {
-            '\'' if !in_double && prev != '\'' => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '(' if !in_single && !in_double => depth += 1,
-            ')' if !in_single && !in_double => depth = depth.saturating_sub(1),
-            ',' if depth == 0 && !in_single && !in_double => {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
                 out.push(input[start..idx].to_string());
                 start = idx + 1;
             }
             _ => {}
         }
-        prev = ch;
     }
     let tail = input[start..].trim();
     if !tail.is_empty() {
@@ -1306,5 +1325,16 @@ mod tests {
             false,
             &["other_col".to_string()],
         ));
+    }
+
+    #[test]
+    fn split_top_level_sql_items_handles_empty_string_literals() {
+        let items = split_top_level_sql_items(
+            "id INTEGER PRIMARY KEY, label TEXT DEFAULT '' NOT NULL, note TEXT DEFAULT 'a''b', active INTEGER DEFAULT 1",
+        );
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[1].trim(), "label TEXT DEFAULT '' NOT NULL");
+        assert_eq!(items[2].trim(), "note TEXT DEFAULT 'a''b'");
+        assert_eq!(items[3].trim(), "active INTEGER DEFAULT 1");
     }
 }

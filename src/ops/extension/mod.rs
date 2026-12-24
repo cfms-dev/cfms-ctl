@@ -35,10 +35,6 @@ use purge::{
 };
 use version::{CfmsServerVersion, check_server_compatibility, discover_server_version};
 
-pub use catalog::{
-    ExtensionCompatibility, ExtensionDependencies, ExtensionMeta, RawExtensionManifest,
-};
-
 /// Summary of an installed extension returned by `extension list` and `extension info`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtensionSummary {
@@ -833,7 +829,7 @@ fn confirm_or_dry_run<R: CommandReport>(
         report.render_human(&ctx.ui);
     }
 
-    confirm_or_abort(prompt, ctx.global.yes)?;
+    confirm_or_abort(prompt, ctx.global.yes, ctx.ui.format())?;
     Ok(true)
 }
 

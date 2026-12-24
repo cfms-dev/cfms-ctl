@@ -10,22 +10,12 @@ pub const ROOT_SCHEMA_REVISION: &str = "e952c02c1454";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaRevisionInfo {
     pub id: &'static str,
-    pub down_revision: Option<&'static str>,
-    pub description: &'static str,
 }
 
 /// Ordered linear chain of supported CFMS Alembic revisions from `e952c02c1454` (0.14.0) to `a66108639ed7`.
 pub const SCHEMA_REVISIONS: &[SchemaRevisionInfo] = &[
-    SchemaRevisionInfo {
-        id: "e952c02c1454",
-        down_revision: None,
-        description: "CFMS 0.14.0 baseline (grant setting permissions)",
-    },
-    SchemaRevisionInfo {
-        id: "a66108639ed7",
-        down_revision: Some("e952c02c1454"),
-        description: "migrate to cacl dacl",
-    },
+    SchemaRevisionInfo { id: "e952c02c1454" },
+    SchemaRevisionInfo { id: "a66108639ed7" },
 ];
 
 /// Return true if `revision` is part of the known CFMS schema history.
@@ -84,30 +74,4 @@ pub const APPLICATION_TABLE_NAMES: &[&str] = &[
     "schedules",
     "schedule_executions",
     "scheduling_runtime_state",
-];
-
-/// Columns backed by auto-increment / PostgreSQL `SERIAL` or `BIGSERIAL` sequences.
-pub const SERIAL_IDENTITY_COLUMNS: &[(&str, &str)] = &[
-    ("comments", "comment_id"),
-    ("group_permissions", "id"),
-    ("user_permissions", "id"),
-    ("user_memberships", "id"),
-    ("dacl_rules", "id"),
-    ("dacl_rule_clauses", "id"),
-    ("dacl_rule_atoms", "id"),
-];
-
-/// Columns that participate in cyclic or self-referential foreign keys and must be
-/// inserted as `NULL` first during cross-database transfer or backup restoration.
-pub const DEFERRED_COLUMNS: &[(&str, &[&str])] = &[
-    ("users", &["preference_dek_id"]),
-    ("documents", &["current_revision_id"]),
-    ("document_revisions", &["parent_revision_id"]),
-];
-
-/// Order in which deferred foreign-key columns are populated after base rows exist.
-pub const DEFERRED_UPDATE_ORDER: &[(&str, &str, &[&str])] = &[
-    ("users", "id", &["preference_dek_id"]),
-    ("document_revisions", "id", &["parent_revision_id"]),
-    ("documents", "id", &["current_revision_id"]),
 ];

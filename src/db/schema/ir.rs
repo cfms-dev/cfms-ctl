@@ -50,14 +50,6 @@ impl TableOwnership {
     pub fn is_extension(&self) -> bool {
         matches!(self, Self::Extension(_))
     }
-
-    #[must_use]
-    pub fn owner(&self) -> Option<&str> {
-        match self {
-            Self::Core => None,
-            Self::Extension(owner) => Some(owner.as_str()),
-        }
-    }
 }
 
 /// Confidence score associated with schema extraction (`StaticAst` marks dynamic constructs `Low`).

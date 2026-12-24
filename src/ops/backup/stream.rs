@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
-use chrono::DateTime;
+use crate::core::time::parse_rfc3339;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use crate::core::error::{CfmsError, Result};
@@ -67,11 +67,11 @@ mod msgpack_bytes {
     use serde::{Deserializer, Serializer, de::Error as _, de::Visitor};
     use std::fmt;
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(bytes)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         struct BytesVisitor;
         impl<'de> Visitor<'de> for BytesVisitor {
             type Value = Vec<u8>;
@@ -113,11 +113,16 @@ pub enum BackupValue {
 }
 
 impl BackupValue {
+    #[cfg(test)]
     pub(crate) fn from_sql(val: &SqlValue) -> Result<Self> {
+        Self::from_sql_owned(val.clone())
+    }
+
+    pub(crate) fn from_sql_owned(val: SqlValue) -> Result<Self> {
         match val {
             SqlValue::Null => Ok(Self::Null),
-            SqlValue::Bool(b) => Ok(Self::Bool(*b)),
-            SqlValue::I64(n) => Ok(Self::I64(*n)),
+            SqlValue::Bool(b) => Ok(Self::Bool(b)),
+            SqlValue::I64(n) => Ok(Self::I64(n)),
             SqlValue::F64(f) => {
                 if !f.is_finite() {
                     return Err(CfmsError::ArchiveIntegrity(format!(
@@ -126,10 +131,10 @@ impl BackupValue {
                 }
                 Ok(Self::F64Bits(f.to_bits()))
             }
-            SqlValue::Str(s) => Ok(Self::Str(s.clone())),
-            SqlValue::Uuid(u) => Ok(Self::Uuid(*u)),
-            SqlValue::Bytes(b) => Ok(Self::Bytes(b.clone())),
-            SqlValue::Json(v) => Ok(Self::JsonText(serde_json::to_string(v).map_err(|e| {
+            SqlValue::Str(s) => Ok(Self::Str(s)),
+            SqlValue::Uuid(u) => Ok(Self::Uuid(u)),
+            SqlValue::Bytes(b) => Ok(Self::Bytes(b)),
+            SqlValue::Json(v) => Ok(Self::JsonText(serde_json::to_string(&v).map_err(|e| {
                 CfmsError::Backup(format!("Failed to serialize JSON cell value: {e}"))
             })?)),
         }
@@ -617,7 +622,7 @@ pub fn validate_manifest_header(
                 "Critical manifest header field 'created_at' cannot be empty".to_string(),
             ));
         }
-        DateTime::parse_from_rfc3339(&manifest.created_at).map_err(|e| {
+        parse_rfc3339(&manifest.created_at).map_err(|e| {
             CfmsError::ArchiveIntegrity(format!(
                 "Critical manifest header field 'created_at' is not valid RFC 3339: {e}"
             ))
@@ -676,16 +681,11 @@ pub fn validate_manifest_header(
 
     let has_config = comp_set.contains("configuration");
     if has_config {
-        let pepper = manifest.configuration.pepper.as_deref().unwrap_or("");
-        let secret = manifest.configuration.secret_key.as_deref().unwrap_or("");
         if manifest.configuration.pepper.is_none() || manifest.configuration.secret_key.is_none() {
             return Err(CfmsError::ArchiveIntegrity(
                 "Archive includes 'configuration' component but is missing `security.pepper` or `server.secret_key`".to_string(),
             ));
         }
-        // Empty strings are rejected as invalid restored secrets only if completely absent? Wait:
-        // allow configured strings (note CFMS config could have pepper empty before fill-pepper, OR enforce non-empty? Let Option presence + String type be required, matching schema!)
-        let _ = (pepper, secret);
     } else if manifest.configuration.pepper.is_some() || manifest.configuration.secret_key.is_some()
     {
         return Err(CfmsError::ArchiveIntegrity(
@@ -721,11 +721,25 @@ pub fn validate_manifest_header(
     Ok(())
 }
 
-/// Encode a batch of typed SQL rows into canonical [`BackupValue`] rows for streaming.
-pub(crate) fn backup_rows_from_sql(rows: &[Vec<SqlValue>]) -> Result<Vec<Vec<BackupValue>>> {
-    rows.iter()
-        .map(|row| row.iter().map(BackupValue::from_sql).collect())
+/// Encode a batch of typed SQL rows into canonical [`BackupValue`] rows without cloning cell buffers.
+pub(crate) fn backup_rows_from_sql(rows: Vec<Vec<SqlValue>>) -> Result<Vec<Vec<BackupValue>>> {
+    rows.into_iter()
+        .map(|row| row.into_iter().map(BackupValue::from_sql_owned).collect())
         .collect()
+}
+
+/// Zero-allocation byte-counting sink used to measure encoded MessagePack row size limits.
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether `nodes`, `folders`, and `documents` stream interleaved as one depth-ordered hierarchy group.
@@ -809,14 +823,15 @@ impl<W: Write> StreamRecordWriter<W> {
         if rows.is_empty() {
             return Ok(());
         }
-        // Validate per-row limit cleanly before combining into batch frame
+        // Validate per-row limit without allocating per-row buffers
         for row in &rows {
-            let encoded = rmp_serde::to_vec_named(row)
+            let mut counter = CountingWriter(0);
+            rmp_serde::encode::write_named(&mut counter, row)
                 .map_err(|e| CfmsError::Backup(format!("Row MessagePack encode failed: {e}")))?;
-            if encoded.len() > MAX_ROW_BYTES {
+            if counter.0 > MAX_ROW_BYTES {
                 return Err(CfmsError::ArchiveIntegrity(format!(
                     "Serialized row in table '{table_name}' ({} bytes) exceeds backup row limit ({MAX_ROW_BYTES} bytes)",
-                    encoded.len()
+                    counter.0
                 )));
             }
         }
@@ -1241,6 +1256,28 @@ impl<R: Read> StreamRecordReader<R> {
             )));
         }
 
+        if tag == TAG_BLOB_CHUNK {
+            if len < 8 {
+                return Err(CfmsError::ArchiveIntegrity(
+                    "BlobChunk payload shorter than 8-byte blob_id header".to_string(),
+                ));
+            }
+            let mut id_buf = [0u8; 8];
+            self.inner.read_exact(&mut id_buf).map_err(|e| {
+                CfmsError::ArchiveIntegrity(format!(
+                    "Truncated BlobChunk header (tag 0x{tag:02x}): {e}"
+                ))
+            })?;
+            let blob_id = u64::from_le_bytes(id_buf);
+            let mut data = vec![0u8; len - 8];
+            self.inner.read_exact(&mut data).map_err(|e| {
+                CfmsError::ArchiveIntegrity(format!(
+                    "Truncated BlobChunk payload (tag 0x{tag:02x}): {e}"
+                ))
+            })?;
+            return Ok(Some(StreamRecord::BlobChunk { blob_id, data }));
+        }
+
         let mut payload = vec![0u8; len];
         self.inner.read_exact(&mut payload).map_err(|e| {
             CfmsError::ArchiveIntegrity(format!(
@@ -1253,10 +1290,11 @@ impl<R: Read> StreamRecordReader<R> {
             TAG_TABLE_ROW_BATCH => {
                 let batch: TableRowBatchPayload = decode_msgpack(&payload, "TableRowBatch")?;
                 for row in &batch.rows {
-                    let row_encoded = rmp_serde::to_vec(row).map_err(|e| {
+                    let mut counter = CountingWriter(0);
+                    rmp_serde::encode::write(&mut counter, row).map_err(|e| {
                         CfmsError::ArchiveIntegrity(format!("Invalid row batch item: {e}"))
                     })?;
-                    if row_encoded.len() > MAX_ROW_BYTES {
+                    if counter.0 > MAX_ROW_BYTES {
                         return Err(CfmsError::ArchiveIntegrity(format!(
                             "Row in table '{}' exceeds limit ({MAX_ROW_BYTES} bytes)",
                             batch.table_name
@@ -1267,18 +1305,6 @@ impl<R: Read> StreamRecordReader<R> {
             }
             TAG_TABLE_END => StreamRecord::TableEnd(decode_msgpack(&payload, "TableEnd")?),
             TAG_BLOB_START => StreamRecord::BlobStart(decode_msgpack(&payload, "BlobStart")?),
-            TAG_BLOB_CHUNK => {
-                if payload.len() < 8 {
-                    return Err(CfmsError::ArchiveIntegrity(
-                        "BlobChunk payload shorter than 8-byte blob_id header".to_string(),
-                    ));
-                }
-                let blob_id = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                StreamRecord::BlobChunk {
-                    blob_id,
-                    data: payload[8..].to_vec(),
-                }
-            }
             TAG_BLOB_END => StreamRecord::BlobEnd(decode_msgpack(&payload, "BlobEnd")?),
             TAG_MISSING_INACTIVE_FILE => {
                 StreamRecord::MissingInactiveFile(decode_msgpack(&payload, "MissingInactiveFile")?)

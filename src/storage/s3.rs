@@ -13,7 +13,7 @@ use aws_sdk_s3::config::{
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -25,7 +25,6 @@ use crate::storage::{
 };
 
 const DEFAULT_S3_PART_BYTES: usize = 8 * 1024 * 1024;
-const MIN_S3_PART_BYTES: usize = 5 * 1024 * 1024;
 const MAX_S3_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_S3_PARTS: u64 = 10_000;
 const DEFAULT_S3_TRANSFER_CONCURRENCY_CAP: usize = 16;
@@ -40,7 +39,6 @@ struct S3Inner {
     bucket: String,
     endpoint_url: Option<String>,
     region: String,
-    addressing_style: S3AddressingStyle,
     force_path_style: bool,
     transfer_concurrency: usize,
     buffer_semaphore: Arc<Semaphore>,
@@ -165,7 +163,6 @@ impl S3Storage {
                 bucket,
                 endpoint_url: cfg.endpoint_url.clone(),
                 region: effective_region,
-                addressing_style: cfg.addressing_style,
                 force_path_style,
                 transfer_concurrency,
                 buffer_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_S3_BUFFER_PERMITS)),
@@ -174,12 +171,6 @@ impl S3Storage {
                 warnings: std::sync::Mutex::new(Vec::new()),
             }),
         })
-    }
-
-    /// Configured target bucket name.
-    #[must_use]
-    pub fn bucket(&self) -> &str {
-        &self.inner.bucket
     }
 
     /// Effective signing region resolved for S3 operations.
@@ -192,12 +183,6 @@ impl S3Storage {
     #[must_use]
     pub fn force_path_style(&self) -> bool {
         self.inner.force_path_style
-    }
-
-    /// Configured addressing style enum.
-    #[must_use]
-    pub fn addressing_style(&self) -> S3AddressingStyle {
-        self.inner.addressing_style
     }
 
     fn record_warning_once(&self, message: String) {
@@ -430,8 +415,8 @@ impl S3Storage {
                 break;
             };
             match res {
-                Ok(_) => outcome.deleted_objects += 1,
-                Err(err) if is_object_not_found_error(&err) => outcome.deleted_objects += 1,
+                Ok(_) => {}
+                Err(err) if is_object_not_found_error(&err) => {}
                 Err(err) => {
                     outcome.errors.push(
                         classify_s3_error("DeleteObject", &bucket, Some(&key), err).to_string(),
@@ -503,24 +488,25 @@ impl StorageBackend for S3Storage {
                     let key_for_err = valid;
                     let bucket_for_err = storage.inner.bucket.clone();
                     let s: StorageByteStream = Box::pin(stream::unfold(
-                        (output.body, false),
-                        move |(mut body, errored)| {
-                            let key_for_err = key_for_err.clone();
-                            let bucket_for_err = bucket_for_err.clone();
-                            async move {
-                                if errored {
-                                    return None;
+                        (output.body, bucket_for_err, key_for_err, false),
+                        |(mut body, bucket_for_err, key_for_err, errored)| async move {
+                            if errored {
+                                return None;
+                            }
+                            match body.next().await {
+                                Some(Ok(chunk)) => {
+                                    Some((Ok(chunk), (body, bucket_for_err, key_for_err, false)))
                                 }
-                                match body.next().await {
-                                    Some(Ok(chunk)) => Some((Ok(chunk), (body, false))),
-                                    Some(Err(err)) => Some((
-                                        Err(CfmsError::Backup(format!(
-                                            "S3 GetObject stream error for 's3://{bucket_for_err}/{key_for_err}': {err}"
-                                        ))),
-                                        (body, true),
-                                    )),
-                                    None => None,
+                                Some(Err(err)) => {
+                                    let msg = format!(
+                                        "S3 GetObject stream error for 's3://{bucket_for_err}/{key_for_err}': {err}"
+                                    );
+                                    Some((
+                                        Err(CfmsError::Backup(msg)),
+                                        (body, bucket_for_err, key_for_err, true),
+                                    ))
                                 }
+                                None => None,
                             }
                         },
                     ));
@@ -603,7 +589,7 @@ impl StorageBackend for S3Storage {
                 key: valid,
                 part_size,
                 tracker,
-                buffer: Vec::new(),
+                buffer: BytesMut::with_capacity(part_size.min(DEFAULT_S3_PART_BYTES)),
                 permits: VecDeque::new(),
                 multipart: None,
             });
@@ -620,7 +606,6 @@ impl StorageBackend for S3Storage {
         let storage = self.clone();
         let src = src_relative_path.to_string();
         let dst = dst_relative_path.to_string();
-        let tracker_handle = tracker.clone_paths_handle();
         Box::pin(async move {
             let valid_src = validate_storage_relative_path(&src)?;
             let valid_dst = validate_storage_relative_path(&dst)?;
@@ -664,7 +649,7 @@ impl StorageBackend for S3Storage {
 
                 match res {
                     Ok(_) => {
-                        tracker_handle.record_written(valid_dst.to_string()).await;
+                        tracker.record_written(valid_dst.to_string()).await;
                         return Ok(size_bytes);
                     }
                     Err(err) if is_precondition_failed_error(&err) => {
@@ -712,16 +697,15 @@ impl StorageBackend for S3Storage {
                     classify_s3_error("CopyObject", &storage.inner.bucket, Some(valid_dst), err)
                 })?;
 
-            tracker_handle.record_written(valid_dst.to_string()).await;
+            tracker.record_written(valid_dst.to_string()).await;
             Ok(size_bytes)
         })
     }
 
     fn rollback_written<'a>(&'a self, tracker: &'a RollbackTracker) -> BoxFuture<'a, RollbackOutcome> {
         let storage = self.clone();
-        let snapshot = tracker.snapshot_for_rollback();
         Box::pin(async move {
-            let (written_keys, active_multiparts) = snapshot.await;
+            let (written_keys, active_multiparts) = tracker.snapshot_for_rollback().await;
             let mut outcome = RollbackOutcome::default();
 
             // 1. Abort all uncommitted multipart uploads in parallel.
@@ -741,11 +725,10 @@ impl StorageBackend for S3Storage {
                 let Some((key, upload_id, res)) = abort_pool.next().await else {
                     break;
                 };
-                match res {
-                    Ok(()) => outcome.aborted_multiparts += 1,
-                    Err(e) => outcome
+                if let Err(e) = res {
+                    outcome
                         .errors
-                        .push(format!("abort multipart '{key}' ({upload_id}): {e}")),
+                        .push(format!("abort multipart '{key}' ({upload_id}): {e}"));
                 }
             }
 
@@ -798,10 +781,7 @@ impl StorageBackend for S3Storage {
 
                 match res {
                     Ok(resp) => {
-                        let batch_errors = resp.errors();
-                        let failed_count = batch_errors.len();
-                        outcome.deleted_objects += batch.len().saturating_sub(failed_count);
-                        for del_err in batch_errors {
+                        for del_err in resp.errors() {
                             let key = del_err.key().unwrap_or("<unknown>");
                             let code = del_err.code().unwrap_or("Error");
                             let msg = del_err.message().unwrap_or("");
@@ -845,7 +825,7 @@ struct S3StagedWriter {
     key: String,
     part_size: usize,
     tracker: Arc<RollbackTracker>,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
     permits: VecDeque<(usize, OwnedSemaphorePermit)>,
     multipart: Option<ActiveMultipartState>,
 }
@@ -1001,13 +981,7 @@ impl S3StagedWriter {
 
     async fn flush_full_parts(&mut self) -> Result<()> {
         while self.buffer.len() >= self.part_size {
-            let chunk = if self.buffer.len() == self.part_size {
-                Bytes::from(std::mem::take(&mut self.buffer))
-            } else {
-                let tail = self.buffer.split_off(self.part_size);
-                let head = std::mem::replace(&mut self.buffer, tail);
-                Bytes::from(head)
-            };
+            let chunk = self.buffer.split_to(self.part_size).freeze();
             let permits = self.take_permits_for_bytes(chunk.len());
             self.spawn_part_upload(chunk, permits).await?;
         }
@@ -1032,7 +1006,7 @@ impl StagedStorageWriter for S3StagedWriter {
             if self.multipart.is_none() {
                 let _permits: VecDeque<(usize, OwnedSemaphorePermit)> =
                     std::mem::take(&mut self.permits);
-                let body = Bytes::from(std::mem::take(&mut self.buffer));
+                let body = self.buffer.split().freeze();
                 self.storage
                     .put_object_no_overwrite(&self.key, body)
                     .await?;
@@ -1041,7 +1015,7 @@ impl StagedStorageWriter for S3StagedWriter {
             }
 
             if !self.buffer.is_empty() {
-                let tail_bytes = Bytes::from(std::mem::take(&mut self.buffer));
+                let tail_bytes = self.buffer.split().freeze();
                 let tail_permits = self.take_permits_for_bytes(tail_bytes.len());
                 if let Err(err) = self.spawn_part_upload(tail_bytes, tail_permits).await {
                     if let Some(ref mut mp) = self.multipart {
@@ -1151,9 +1125,7 @@ fn compute_part_size(size_hint: Option<u64>) -> Result<usize> {
         )));
     }
     let aligned_mib = min_for_limit.div_ceil(1024 * 1024) * (1024 * 1024);
-    let chosen = aligned_mib
-        .max(DEFAULT_S3_PART_BYTES as u64)
-        .max(MIN_S3_PART_BYTES as u64);
+    let chosen = aligned_mib.max(DEFAULT_S3_PART_BYTES as u64);
     usize::try_from(chosen).map_err(|_| {
         CfmsError::Backup(format!(
             "Required S3 part size {chosen} exceeds platform pointer size"

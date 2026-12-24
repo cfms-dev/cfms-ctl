@@ -169,6 +169,7 @@ pub(crate) struct VerifiedArchiveReader<R: Read> {
     active_tables: BTreeMap<String, ActiveTableTracker>,
     completed_tables: BTreeMap<String, TableDigestSummary>,
     node_col_indices: Option<NodeColumnIndices>,
+    folder_id_idx: Option<usize>,
     seen_node_ids: HashSet<String>,
     seen_folder_ids: HashSet<String>,
     file_col_indices: Option<FileColumnIndices>,
@@ -178,6 +179,7 @@ pub(crate) struct VerifiedArchiveReader<R: Read> {
     accounted_file_ids: HashSet<String>,
     active_blob: Option<ActiveBlobTracker>,
     completed_blobs: HashMap<u64, (String, BlobEndPayload)>,
+    seen_blob_paths: HashSet<String>,
     blobs_order: Vec<BlobEndPayload>,
     referenced_blob_ids: HashSet<u64>,
     files_order: Vec<FileEntryPayload>,
@@ -188,7 +190,7 @@ pub(crate) struct VerifiedArchiveReader<R: Read> {
 impl VerifiedArchiveReader<BufReader<File>> {
     /// Open an encrypted `.confbak` file from disk, authenticate the outer header & Chunk 0,
     /// and parse and validate [`ManifestHeader`].
-    pub fn open_file(
+    pub(crate) fn open_file(
         path: &Path,
         master_key: &Zeroizing<[u8; 32]>,
     ) -> Result<(BackupHeaderReport, ManifestHeader, Self)> {
@@ -204,7 +206,7 @@ impl VerifiedArchiveReader<BufReader<File>> {
 impl<R: Read> VerifiedArchiveReader<R> {
     /// Wrap any `Read` source, verify outer envelope + HKDF/AES-256-GCM Chunk 0 + Zstd header,
     /// and validate the decrypted [`ManifestHeader`].
-    pub fn open(
+    pub(crate) fn open(
         mut source: R,
         master_key: &Zeroizing<[u8; 32]>,
         path_display: &str,
@@ -230,6 +232,14 @@ impl<R: Read> VerifiedArchiveReader<R> {
                 id_idx: spec_col_idx(spec, "id", "nodes")?,
                 parent_id_idx: spec_col_idx(spec, "parent_id", "nodes")?,
             })
+        } else {
+            None
+        };
+        let folder_id_idx = if coupled {
+            let spec = manifest.tables.get("folders").ok_or_else(|| {
+                CfmsError::ArchiveIntegrity("Missing 'folders' table schema".to_string())
+            })?;
+            Some(spec_col_idx(spec, "id", "folders")?)
         } else {
             None
         };
@@ -263,6 +273,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
             active_tables: BTreeMap::new(),
             completed_tables: BTreeMap::new(),
             node_col_indices,
+            folder_id_idx,
             seen_node_ids: HashSet::new(),
             seen_folder_ids: HashSet::new(),
             file_col_indices,
@@ -272,6 +283,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
             accounted_file_ids: HashSet::new(),
             active_blob: None,
             completed_blobs: HashMap::new(),
+            seen_blob_paths: HashSet::new(),
             blobs_order: Vec::new(),
             referenced_blob_ids: HashSet::new(),
             files_order: Vec::new(),
@@ -282,7 +294,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
     }
 
     /// Read and fully verify the next sequential event (`Ok(None)` at authenticated EOF).
-    pub fn next_event(&mut self) -> Result<Option<VerifiedArchiveEvent>> {
+    pub(crate) fn next_event(&mut self) -> Result<Option<VerifiedArchiveEvent>> {
         let Some(ref mut reader) = self.reader else {
             return Ok(None);
         };
@@ -449,9 +461,9 @@ impl<R: Read> VerifiedArchiveReader<R> {
                     }
                 }
             } else if table_name == "folders"
-                && let Some(ref indices) = self.node_col_indices
+                && let Some(id_idx) = self.folder_id_idx
             {
-                let folder_id = sql_val_to_id(&sql_row[indices.id_idx], "folders.id")?;
+                let folder_id = sql_val_to_id(&sql_row[id_idx], "folders.id")?;
                 if !self.seen_folder_ids.insert(folder_id.clone()) {
                     return Err(CfmsError::ArchiveIntegrity(format!(
                         "Duplicate folder ID '{folder_id}' in 'folders' table stream"
@@ -508,11 +520,14 @@ impl<R: Read> VerifiedArchiveReader<R> {
                 validate_oidc_binding(&cred_id, &issuer, &subject, digest)?;
             }
 
-            let tracker = self.active_tables.get_mut(&table_name).unwrap();
-            hash_canonical_row(&mut tracker.hasher, &sql_row)?;
-            tracker.row_count += 1;
             converted_rows.push(sql_row);
         }
+
+        let tracker = self.active_tables.get_mut(&table_name).unwrap();
+        for sql_row in &converted_rows {
+            hash_canonical_row(&mut tracker.hasher, sql_row)?;
+        }
+        tracker.row_count += converted_rows.len() as u64;
 
         Ok(VerifiedArchiveEvent::TableBatch {
             table_name,
@@ -592,11 +607,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
             )));
         }
         let valid_path = validate_storage_relative_path(&storage_path)?.to_string();
-        if self
-            .completed_blobs
-            .values()
-            .any(|(existing_path, _)| existing_path == &valid_path)
-        {
+        if !self.seen_blob_paths.insert(valid_path.clone()) {
             return Err(CfmsError::ArchiveIntegrity(format!(
                 "Duplicate blob storage_path '{valid_path}' in archive stream"
             )));

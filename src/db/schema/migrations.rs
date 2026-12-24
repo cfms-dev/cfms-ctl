@@ -93,7 +93,7 @@ pub async fn upgrade_database_schema(pool: &DbPool) -> Result<SchemaUpgradeOutco
 
     let mut applied = Vec::with_capacity(pending.len());
     for rev in pending {
-        apply_revision_step(pool, rev.id, &compatibility).await?;
+        apply_revision_step(pool, rev.id).await?;
         set_alembic_version(pool, rev.id).await?;
         applied.push(rev.id.to_string());
     }
@@ -379,7 +379,7 @@ pub async fn plan_hybrid_upgrade(
         _ => None,
     };
 
-    let mut target_revision = target_ir
+    let target_revision = target_ir
         .schema_revision
         .clone()
         .or_else(|| alembic_analysis.as_ref().and_then(|a| a.single_head.clone()))
@@ -479,11 +479,6 @@ pub async fn plan_hybrid_upgrade(
     let live_table_names: HashSet<String> = live_ir.tables.keys().cloned().collect();
     let effective_target =
         filter_target_ir(target_ir, Some(&live_table_names), opts.include_extensions);
-    if target_ir.schema_revision.is_none()
-        && let Some(ref single_head) = alembic_analysis.as_ref().and_then(|a| a.single_head.clone())
-    {
-        target_revision = single_head.clone();
-    }
 
     let historical_steps: Vec<String> = if is_known_revision(current_rev) && current_rev != LATEST_SCHEMA_REVISION {
         revisions_after(current_rev)
@@ -570,6 +565,16 @@ pub async fn execute_hybrid_upgrade(
     opts: &HybridUpgradeOptions,
 ) -> Result<HybridUpgradeOutcome> {
     let plan = plan_hybrid_upgrade(pool, paths, target_ir, opts).await?;
+    execute_hybrid_upgrade_with_plan(pool, paths, plan, opts).await
+}
+
+/// Execute an already-computed [`HybridUpgradePlan`] without repeating live introspection or planning.
+pub async fn execute_hybrid_upgrade_with_plan(
+    pool: &DbPool,
+    paths: Option<&WorkspacePaths>,
+    plan: HybridUpgradePlan,
+    opts: &HybridUpgradeOptions,
+) -> Result<HybridUpgradeOutcome> {
 
     if opts.dry_run {
         let planned_sql_count = match plan.strategy {
@@ -640,7 +645,7 @@ pub async fn execute_hybrid_upgrade(
         UpgradeStrategy::HistoricalNative => {
             let mut applied = Vec::with_capacity(plan.historical_steps.len());
             for rev in &plan.historical_steps {
-                apply_revision_step(pool, rev, &plan.compatibility).await?;
+                apply_revision_step(pool, rev).await?;
                 set_alembic_version(pool, rev).await?;
                 applied.push(rev.clone());
             }
@@ -733,7 +738,7 @@ pub async fn execute_hybrid_upgrade(
             let mut applied = Vec::new();
             if !plan.historical_steps.is_empty() {
                 for rev in &plan.historical_steps {
-                    apply_revision_step(pool, rev, &plan.compatibility).await?;
+                    apply_revision_step(pool, rev).await?;
                     set_alembic_version(pool, rev).await?;
                     applied.push(rev.clone());
                 }
@@ -880,14 +885,13 @@ async fn execute_diff_plan_sql(pool: &DbPool, plan: &SchemaDiffPlan) -> Result<u
 #[derive(Debug, Clone)]
 pub enum AlembicDirection {
     UpgradeHead,
-    UpgradeTo(String),
     DowngradeTo(String),
 }
 
 impl AlembicDirection {
     fn command_name(&self) -> &'static str {
         match self {
-            Self::UpgradeHead | Self::UpgradeTo(_) => "upgrade",
+            Self::UpgradeHead => "upgrade",
             Self::DowngradeTo(_) => "downgrade",
         }
     }
@@ -895,7 +899,7 @@ impl AlembicDirection {
     fn target_arg(&self) -> &str {
         match self {
             Self::UpgradeHead => "head",
-            Self::UpgradeTo(rev) | Self::DowngradeTo(rev) => rev.as_str(),
+            Self::DowngradeTo(rev) => rev.as_str(),
         }
     }
 
@@ -978,7 +982,8 @@ finally:
             .env("CFMS_ALEMBIC_TARGET", direction.target_arg())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -1031,11 +1036,7 @@ pub(crate) async fn apply_cacl_migration_step(pool: &DbPool) -> Result<()> {
     step_a66108639ed7(pool).await
 }
 
-async fn apply_revision_step(
-    pool: &DbPool,
-    revision: &str,
-    _compat: &ServerCompatibility,
-) -> Result<()> {
+async fn apply_revision_step(pool: &DbPool, revision: &str) -> Result<()> {
     match revision {
         "a66108639ed7" => step_a66108639ed7(pool).await,
         other => Err(CfmsError::SchemaDrift(format!(
@@ -1049,10 +1050,7 @@ async fn apply_revision_step(
 // ============================================================================
 
 fn now_unix_seconds() -> f64 {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    dur.as_secs_f64()
+    crate::core::time::now_unix_seconds()
 }
 
 async fn has_column(pool: &DbPool, table: &str, col: &str) -> Result<bool> {

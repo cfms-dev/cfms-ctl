@@ -19,7 +19,6 @@ use crate::cli::permission::{
     PermissionCommand, PermissionPurgeExpiredArgs, PermissionSyncDefaultsArgs,
 };
 use crate::core::error::{CfmsError, Result};
-use crate::core::paths::WorkspacePaths;
 use crate::db::backend::DbPool;
 use crate::ops::AppContext;
 use crate::ops::audit::filter::format_unix_utc;
@@ -311,13 +310,12 @@ pub async fn purge_expired(
 
     let paths = ctx.resolve_paths()?;
     let pool = ctx.connect_db(&paths).await?;
-    purge_expired_with_context(&pool, Some(&paths), args, &ctx.ui, ctx.global.yes).await
+    purge_expired_with_context(&pool, args, &ctx.ui, ctx.global.yes).await
 }
 
 /// Core testable implementation of `purge-expired` with an injected pool.
-pub async fn purge_expired_with_context(
+async fn purge_expired_with_context(
     pool: &DbPool,
-    _paths: Option<&WorkspacePaths>,
     args: &PermissionPurgeExpiredArgs,
     ui: &UiConsole,
     yes: bool,
@@ -397,6 +395,7 @@ pub async fn purge_expired_with_context(
                 cfg.cutoff_utc
             ),
             yes,
+            ui.format(),
         )?;
     }
 
@@ -458,7 +457,7 @@ pub async fn sync_defaults(
 }
 
 /// Core testable implementation of `sync-defaults` with injected pool and resolved defaults.
-pub async fn sync_defaults_with_context(
+async fn sync_defaults_with_context(
     pool: &DbPool,
     defaults: &DefaultGroupPermissions,
     target_groups: &[String],
@@ -525,6 +524,7 @@ pub async fn sync_defaults_with_context(
             preview.missing_count
         ),
         yes,
+        ui.format(),
     )?;
 
     let outcome = sync_default_groups(
@@ -611,6 +611,7 @@ mod tests {
     use crate::cli::GlobalOpts;
     use crate::cli::permission::PermissionScope;
     use crate::core::lock::RuntimeLock;
+    use crate::core::paths::WorkspacePaths;
     use crate::db::schema::create_head_schema;
     use crate::ops::user::db::DbTx;
     use sqlx::SqlitePool;

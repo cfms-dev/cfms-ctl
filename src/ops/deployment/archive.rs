@@ -7,7 +7,6 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
-use sha2::{Digest, Sha256};
 use tar::{Archive as TarArchive, EntryType};
 use tempfile::TempDir;
 use zip::CompressionMethod;
@@ -30,11 +29,10 @@ use super::models::{
 /// Verified and staged CFMS release extracted under an isolated temporary or maintenance staging directory.
 #[derive(Debug)]
 pub struct StagedRelease {
-    pub archive_path: PathBuf,
     pub checksum: ChecksumVerificationInfo,
     pub manifest: ValidatedManifest,
     pub extracted_dir: PathBuf,
-    _temp_guard: Option<TempDir>,
+    _temp_guard: TempDir,
 }
 
 /// Parse a `SHA256SUMS.txt` or `<archive>.sha256` file and locate the expected digest for `target_filename`.
@@ -63,6 +61,15 @@ pub fn parse_checksum_file_for_asset(
         ))
     })?;
 
+    parse_checksum_str_for_asset(&raw, &checksums_path.display().to_string(), target_filename)
+}
+
+/// Parse `SHA256SUMS.txt` content directly from a UTF-8 string without writing a temporary file.
+pub fn parse_checksum_str_for_asset(
+    raw: &str,
+    source_label: &str,
+    target_filename: &str,
+) -> Result<Option<String>> {
     let mut non_empty_lines = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -87,8 +94,8 @@ pub fn parse_checksum_file_for_asset(
         {
             let clean_name = normalize_checksum_target_name(name_part);
             if clean_name == target_filename {
-                let hex = validate_sha256_hex(hex_part, &checksums_path.display().to_string())?;
-                record_unique_digest(&mut matched_digest, hex, checksums_path, target_filename)?;
+                let hex = validate_sha256_hex(hex_part, source_label)?;
+                record_unique_digest(&mut matched_digest, hex, source_label, target_filename)?;
             }
             continue;
         }
@@ -101,8 +108,8 @@ pub fn parse_checksum_file_for_asset(
             let asset_name = rest_token.strip_prefix('*').unwrap_or(rest_token);
             let clean_name = normalize_checksum_target_name(asset_name);
             if clean_name == target_filename {
-                let hex = validate_sha256_hex(hex_token, &checksums_path.display().to_string())?;
-                record_unique_digest(&mut matched_digest, hex, checksums_path, target_filename)?;
+                let hex = validate_sha256_hex(hex_token, source_label)?;
+                record_unique_digest(&mut matched_digest, hex, source_label, target_filename)?;
             }
         }
     }
@@ -119,15 +126,14 @@ fn normalize_checksum_target_name(raw: &str) -> &str {
 fn record_unique_digest(
     slot: &mut Option<String>,
     digest: String,
-    path: &Path,
+    source_label: &str,
     asset: &str,
 ) -> Result<()> {
     if let Some(existing) = slot
         && existing != &digest
     {
         return Err(CfmsError::ArchiveIntegrity(format!(
-            "Conflicting SHA-256 entries for '{asset}' inside '{}'",
-            path.display()
+            "Conflicting SHA-256 entries for '{asset}' inside '{source_label}'"
         )));
     }
     *slot = Some(digest);
@@ -135,20 +141,8 @@ fn record_unique_digest(
 }
 
 /// Verify package size + SHA-256 digest against optional `--sha256`, `--checksums`, or sibling checksum files.
-///
-/// When operators provide a local archive without an external checksum file or `--sha256`, this
-/// still computes and reports the archive SHA-256 and delegates full integrity enforcement to the
-/// internal `release-manifest.json` hash verification during staging.
-pub fn verify_package_checksum(
-    package_path: &Path,
-    explicit_sha256: Option<&str>,
-    explicit_checksums: Option<&Path>,
-) -> Result<ChecksumVerificationInfo> {
-    verify_package_checksum_with_source(package_path, explicit_sha256, None, explicit_checksums)
-}
-
-/// Variant of [`verify_package_checksum`] allowing callers (such as online GitHub updates) to
-/// supply a custom provenance label when passing an already-verified explicit SHA-256 digest.
+/// Verify an archive's SHA-256 digest against explicit `--sha256` or checksum files, allowing
+/// callers (such as online GitHub updates) to supply a custom provenance label.
 pub fn verify_package_checksum_with_source(
     package_path: &Path,
     explicit_sha256: Option<&str>,
@@ -272,6 +266,7 @@ pub fn verify_package_checksum_with_source(
 
 /// Extract and cryptographically verify a `.zip`, `.tar.gz`, or `.tgz` release bundle into an isolated
 /// staging directory (inside `staging_parent` if supplied, or a temporary directory if `None`).
+#[cfg(test)]
 pub fn stage_release_archive(
     package_path: &Path,
     explicit_sha256: Option<&str>,
@@ -333,11 +328,10 @@ pub fn stage_release_archive_with_source(
     let validated_manifest = verify_staged_release_tree(&extracted_dir)?;
 
     Ok(StagedRelease {
-        archive_path: package_path.to_path_buf(),
         checksum,
         manifest: validated_manifest,
         extracted_dir,
-        _temp_guard: Some(temp_guard),
+        _temp_guard: temp_guard,
     })
 }
 
@@ -466,8 +460,7 @@ fn copy_bounded_stream(
     remaining_budget: &mut u64,
     package_path: &Path,
     member_name: &str,
-) -> Result<(u64, String)> {
-    let mut hasher = Sha256::new();
+) -> Result<u64> {
     let mut buf = [0u8; 64 * 1024];
     let mut member_bytes = 0u64;
     loop {
@@ -489,10 +482,9 @@ fn copy_bounded_stream(
         }
         *remaining_budget -= chunk_len;
         member_bytes += chunk_len;
-        hasher.update(&buf[..n]);
         writer.write_all(&buf[..n])?;
     }
-    Ok((member_bytes, hex::encode(hasher.finalize())))
+    Ok(member_bytes)
 }
 
 fn extract_zip_raw_entries(package_path: &Path, dest: &Path) -> Result<ExtractedRawState> {

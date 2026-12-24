@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use crate::core::time::now_rfc3339_utc;
 use uuid::Uuid;
 
 use crate::cli::deployment::{
@@ -15,7 +15,7 @@ use crate::cli::deployment::{
 };
 use crate::core::{
     CfmsError, ConfigDocument, Result, RuntimeLock, WorkspacePaths, atomic_write,
-    ensure_safe_directory_chain, retry_fs_op,
+    ensure_safe_directory_chain,
 };
 use crate::db::schema::analyze_alembic_directory;
 use crate::ops::AppContext;
@@ -66,7 +66,7 @@ fn ensure_confirmed(ctx: &AppContext, prompt: &str, dry_run: bool) -> Result<()>
                 .to_string(),
         ));
     }
-    confirm_or_abort(prompt, ctx.global.yes)
+    confirm_or_abort(prompt, ctx.global.yes, ctx.ui.format())
 }
 
 fn preview_or_apply_config_merge(
@@ -396,13 +396,10 @@ async fn execute_update_with_config(
     };
 
     let active = load_manifest_file(&paths.release_manifest_path)?;
-    let check = check_github_release_with_config(
-        cfg,
-        &args.online,
-        Some(&active.manifest.version),
-        args.require_github_digest,
-    )
-    .await?;
+    let resolved =
+        fetch_and_resolve_release_with_config(cfg, &args.online, args.require_github_digest)
+            .await?;
+    let check = super::online::check_report_from_resolved(&resolved, Some(&active.manifest.version))?;
 
     if !check.update_available {
         return Ok(DeploymentMutationReport {
@@ -429,9 +426,6 @@ async fn execute_update_with_config(
         });
     }
 
-    let resolved =
-        fetch_and_resolve_release_with_config(cfg, &args.online, args.require_github_digest)
-            .await?;
     let extra_warnings = resolved.warnings.clone();
     let downloaded = download_verified_github_release(resolved, ctx.ui.format()).await?;
     let checksum = LocalChecksumArgs {
@@ -620,7 +614,7 @@ async fn run_upgrade_flow(
         transaction_id: tx_id,
         operation: TransactionOperation::Upgrade,
         phase: TransactionPhase::Activation,
-        started_at: Some(Utc::now().to_rfc3339()),
+        started_at: Some(now_rfc3339_utc()),
         source_release_id: source_manifest.release_id.clone(),
         target_release_id: staged.manifest.release_id.clone(),
         source_version: source_manifest.manifest.version.clone(),
@@ -746,7 +740,7 @@ async fn run_upgrade_flow(
     save_settings(
         paths,
         &DeploymentSettings {
-            format_version: 1,
+            format_version: super::models::SETTINGS_FORMAT_VERSION,
             extras: env_plan.extras.clone(),
         },
     )?;
@@ -984,7 +978,7 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                 return Ok(());
             }
             // Safe default for interrupted activation: restore source via journal or `versions/` snapshot.
-            restore_source_release_state(ctx, &paths, &tx, args.skip_env).await?;
+            restore_source_release_state(&paths, &tx, args.skip_env).await?;
             clear_transaction_artifacts(&paths, Some(&tx))?;
             let _ = remove_stored_release_dir(&paths, &tx.source_release_id);
             emit_resume_done(
@@ -1023,7 +1017,7 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                     source_rel_opt.as_deref(),
                 )
                 .await?;
-                restore_source_release_state(ctx, &paths, &tx, args.skip_env).await?;
+                restore_source_release_state(&paths, &tx, args.skip_env).await?;
                 clear_transaction_artifacts(&paths, Some(&tx))?;
                 let _ = remove_stored_release_dir(&paths, &tx.source_release_id);
                 emit_resume_done(
@@ -1199,7 +1193,6 @@ fn recommend_resume_step(tx: &DeploymentTransaction, cls: &ResumeDbClassificatio
 }
 
 async fn restore_source_release_state(
-    _ctx: &AppContext,
     paths: &WorkspacePaths,
     tx: &DeploymentTransaction,
     skip_env: bool,
@@ -1467,7 +1460,7 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
     sync_python_environment(&paths, &env_plan).await?;
 
     let settings = DeploymentSettings {
-        format_version: 1,
+        format_version: super::models::SETTINGS_FORMAT_VERSION,
         extras: env_plan.extras.clone(),
     };
     save_settings(&paths, &settings)?;
@@ -1612,7 +1605,7 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
     }
 
     let settings = DeploymentSettings {
-        format_version: 1,
+        format_version: super::models::SETTINGS_FORMAT_VERSION,
         extras: {
             let set: BTreeSet<String> = args
                 .extras
@@ -1664,14 +1657,6 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
     };
     ctx.ui.render(&report);
     Ok(())
-}
-
-// Keep retry helper cleanly accessible when staging leftovers exist in future checks.
-#[allow(dead_code)]
-fn _clean_staging_best_effort(path: &Path) {
-    if path.exists() {
-        let _ = retry_fs_op(|| fs::remove_dir_all(path));
-    }
 }
 
 #[cfg(test)]

@@ -27,7 +27,6 @@ use crate::db::schema::ir::{
 pub struct AlembicScriptMeta {
     pub revision: String,
     pub down_revisions: Vec<String>,
-    pub file_path: PathBuf,
     pub has_data_dml: bool,
     pub dml_reasons: Vec<String>,
 }
@@ -44,12 +43,9 @@ pub struct AlembicDirectoryAnalysis {
 /// Pending migration chain evaluation between a live DB revision and codebase head.
 #[derive(Debug, Clone)]
 pub struct PendingAlembicAnalysis {
-    pub heads: Vec<String>,
-    pub single_head: Option<String>,
     pub pending_revisions: Vec<String>,
     pub dml_revisions: Vec<(String, Vec<String>)>,
     pub has_data_dml: bool,
-    pub target_reachable_from_current: bool,
 }
 
 impl AlembicDirectoryAnalysis {
@@ -58,34 +54,25 @@ impl AlembicDirectoryAnalysis {
     pub fn pending_since(&self, current_revision: Option<&str>) -> PendingAlembicAnalysis {
         let Some(head) = &self.single_head else {
             return PendingAlembicAnalysis {
-                heads: self.heads.clone(),
-                single_head: None,
                 pending_revisions: Vec::new(),
                 dml_revisions: Vec::new(),
                 has_data_dml: false,
-                target_reachable_from_current: false,
             };
         };
 
         let Some(curr) = current_revision else {
             return PendingAlembicAnalysis {
-                heads: self.heads.clone(),
-                single_head: Some(head.clone()),
                 pending_revisions: Vec::new(),
                 dml_revisions: Vec::new(),
                 has_data_dml: false,
-                target_reachable_from_current: false,
             };
         };
 
         if curr == head {
             return PendingAlembicAnalysis {
-                heads: self.heads.clone(),
-                single_head: Some(head.clone()),
                 pending_revisions: Vec::new(),
                 dml_revisions: Vec::new(),
                 has_data_dml: false,
-                target_reachable_from_current: true,
             };
         }
 
@@ -113,12 +100,9 @@ impl AlembicDirectoryAnalysis {
 
         if !found_current {
             return PendingAlembicAnalysis {
-                heads: self.heads.clone(),
-                single_head: Some(head.clone()),
                 pending_revisions: Vec::new(),
                 dml_revisions: Vec::new(),
                 has_data_dml: false,
-                target_reachable_from_current: false,
             };
         }
 
@@ -163,12 +147,9 @@ impl AlembicDirectoryAnalysis {
         let has_data_dml = !dml_revisions.is_empty();
 
         PendingAlembicAnalysis {
-            heads: self.heads.clone(),
-            single_head: Some(head.clone()),
             pending_revisions: ordered,
             dml_revisions,
             has_data_dml,
-            target_reachable_from_current: true,
         }
     }
 }
@@ -219,7 +200,7 @@ pub fn analyze_alembic_directory(versions_dir: &Path) -> Result<AlembicDirectory
                 continue;
             }
         };
-        if let Some(meta) = parse_alembic_script(&path, parsed.syntax()) {
+        if let Some(meta) = parse_alembic_script(parsed.syntax()) {
             scripts.insert(meta.revision.clone(), meta);
         }
     }
@@ -257,7 +238,7 @@ pub fn analyze_alembic_directory(versions_dir: &Path) -> Result<AlembicDirectory
     })
 }
 
-fn parse_alembic_script(path: &Path, module: &ModModule) -> Option<AlembicScriptMeta> {
+fn parse_alembic_script(module: &ModModule) -> Option<AlembicScriptMeta> {
     let mut revision: Option<String> = None;
     let mut down_revisions: Vec<String> = Vec::new();
     let mut dml_reasons: Vec<String> = Vec::new();
@@ -297,7 +278,6 @@ fn parse_alembic_script(path: &Path, module: &ModModule) -> Option<AlembicScript
         AlembicScriptMeta {
             revision: rev,
             down_revisions,
-            file_path: path.to_path_buf(),
             has_data_dml: !dml_reasons.is_empty(),
             dml_reasons,
         }
@@ -522,7 +502,6 @@ pub fn extract_static_schema_ir(
             tablename,
             &rec.ownership,
             &class_chain,
-            &classes,
             &env,
             &custom_types,
             &mut warnings,
@@ -845,7 +824,6 @@ fn build_table_from_chain(
     table_name: &str,
     ownership: &TableOwnership,
     chain: &[&ClassRecord],
-    _classes: &HashMap<String, ClassRecord>,
     env: &HashMap<String, StaticScalar>,
     custom_types: &HashMap<String, CanonicalType>,
     warnings: &mut Vec<String>,
@@ -1033,9 +1011,9 @@ fn is_classvar_or_relationship(annotation: &Expr, value: Option<&Expr>) -> bool 
         return true;
     }
     if let Some(Expr::Call(call)) = value
-        && expr_dotted_last(&call.func).is_some_and(|n| matches!(n, "relationship" | "deferred" | "column_property"))
+        && expr_dotted_last(&call.func) == Some("relationship")
     {
-        return matches!(expr_dotted_last(&call.func), Some("relationship"));
+        return true;
     }
     false
 }
@@ -1071,14 +1049,20 @@ fn unwrap_optional_annotation(expr: &Expr) -> (Option<CanonicalType>, bool) {
 }
 
 fn python_type_to_canonical(expr: &Expr) -> Option<CanonicalType> {
-    let name = expr_dotted_name(expr)?;
+    let base_expr = match expr {
+        Expr::Subscript(sub) => &sub.value,
+        other => other,
+    };
+    let name = expr_dotted_name(base_expr)?;
     match name.as_str() {
         "str" => Some(CanonicalType::Text),
         "int" => Some(CanonicalType::Integer),
         "float" => Some(CanonicalType::Double),
         "bool" => Some(CanonicalType::Boolean),
         "bytes" => Some(CanonicalType::Blob),
-        "dict" => Some(CanonicalType::Json),
+        "dict" | "typing.Dict" | "Dict" | "list" | "typing.List" | "List" => {
+            Some(CanonicalType::Json)
+        }
         "uuid.UUID" | "UUID" => Some(CanonicalType::Uuid),
         "datetime.datetime" | "datetime" => Some(CanonicalType::DateTime { timezone: false }),
         "datetime.date" | "date" => Some(CanonicalType::Date),

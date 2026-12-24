@@ -14,7 +14,7 @@ use crate::core::Result;
 use crate::ops::AppContext;
 use crate::ui::OutputFormat;
 
-pub use format::{BACKUP_MAGIC, BackupHeaderReport, read_backup_header};
+pub use format::{BACKUP_MAGIC, read_backup_header};
 
 /// Dispatch `cfms-ctl backup` subcommands.
 pub async fn handle(ctx: &AppContext, cmd: BackupCommand) -> Result<()> {

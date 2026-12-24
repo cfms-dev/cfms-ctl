@@ -1,29 +1,19 @@
 //! Cross-platform runtime lock compatible with CFMS `src/.maintenance/server.lock`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use fs4::FileExt;
 use crate::core::error::{CfmsError, Result};
 use crate::core::paths::WorkspacePaths;
 
 /// Exclusive RAII guard over `src/.maintenance/server.lock`.
 #[derive(Debug)]
 pub struct ServerLockGuard {
-    path: PathBuf,
     file: File,
 }
 
 impl Drop for ServerLockGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
-}
-
-impl ServerLockGuard {
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+        let _ = self.file.unlock();
     }
 }
 
@@ -52,14 +42,13 @@ impl RuntimeLock {
             .truncate(false)
             .open(&lock_path)?;
 
-        if file.seek(SeekFrom::End(0))? == 0 {
-            file.write_all(b"\0")?;
-            file.flush()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(CfmsError::RuntimeLocked(paths.server_root.clone()));
+            }
+            Err(TryLockError::Error(err)) => return Err(CfmsError::Io(err)),
         }
-        file.seek(SeekFrom::Start(0))?;
-
-        FileExt::try_lock(&file)
-            .map_err(|_| CfmsError::RuntimeLocked(paths.server_root.clone()))?;
 
         let metadata = serde_json::json!({ "pid": std::process::id() }).to_string();
         file.set_len(0)?;
@@ -67,13 +56,10 @@ impl RuntimeLock {
         file.write_all(metadata.as_bytes())?;
         file.flush()?;
 
-        Ok(ServerLockGuard {
-            path: lock_path,
-            file,
-        })
+        Ok(ServerLockGuard { file })
     }
 
-    /// Probe whether the server lock is currently free without modifying state.
+    /// Probe whether the server lock is currently held without modifying state.
     #[must_use]
     pub fn is_locked(paths: &WorkspacePaths) -> bool {
         let lock_path = paths.server_lock_path();
@@ -83,15 +69,20 @@ impl RuntimeLock {
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
             return false;
         };
-        if FileExt::try_lock(&file).is_ok() {
-            let _ = FileExt::unlock(&file);
-            false
-        } else {
-            true
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
         }
     }
 
     /// Return the active holder PID recorded in `server.lock` when [`Self::is_locked`] is true.
+    ///
+    /// Note: on Windows, mandatory exclusive file locks prevent reading the locked byte range
+    /// from another handle (`ERROR_LOCK_VIOLATION`), in which case `None` is returned.
     #[must_use]
     pub fn holder_pid(paths: &WorkspacePaths) -> Option<u32> {
         if !Self::is_locked(paths) {

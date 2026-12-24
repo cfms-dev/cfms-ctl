@@ -2,6 +2,7 @@
 //! and multi-dialect native DDL SQL, plus shared executable SQL statement compilation.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use minijinja::{Environment, context, value::Serde};
 use serde::Serialize;
@@ -17,6 +18,15 @@ use crate::db::schema::risk::RiskAuditReport;
 
 const NATIVE_DDL_TEMPLATE: &str = include_str!("templates/native_ddl.sql.j2");
 const ALEMBIC_MIGRATION_TEMPLATE: &str = include_str!("templates/alembic_migration.py.j2");
+
+static TEMPLATE_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
+    let mut env = Environment::new();
+    env.add_template("native_ddl", NATIVE_DDL_TEMPLATE)
+        .expect("embedded native_ddl.sql.j2 template is valid");
+    env.add_template("alembic_migration", ALEMBIC_MIGRATION_TEMPLATE)
+        .expect("embedded alembic_migration.py.j2 template is valid");
+    env
+});
 
 /// Options when rendering an Alembic Python migration script.
 #[derive(Debug, Clone)]
@@ -190,7 +200,7 @@ pub fn compile_op_to_sql_statements(op: &SchemaOp, kind: DatabaseKind) -> Vec<St
         }
         SchemaOp::AlterColumn {
             table,
-            old_column,
+            old_column: _,
             new_column,
             type_changed,
             nullable_changed,
@@ -199,7 +209,6 @@ pub fn compile_op_to_sql_statements(op: &SchemaOp, kind: DatabaseKind) -> Vec<St
             ..
         } => compile_alter_column_sql(
             table,
-            old_column,
             new_column,
             *type_changed,
             *nullable_changed,
@@ -273,10 +282,8 @@ pub fn compile_op_to_sql_statements(op: &SchemaOp, kind: DatabaseKind) -> Vec<St
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_alter_column_sql(
     table: &str,
-    _old_column: &ColumnIr,
     new_column: &ColumnIr,
     type_changed: bool,
     nullable_changed: bool,
@@ -388,10 +395,6 @@ pub fn render_native_ddl_sql(
     audit: &RiskAuditReport,
     opts: &SqlRenderOptions,
 ) -> Result<String> {
-    let mut env = Environment::new();
-    env.add_template("native_ddl", NATIVE_DDL_TEMPLATE)
-        .map_err(|e| CfmsError::Database(format!("Failed to load SQL template: {e}")))?;
-
     let mut op_blocks = Vec::new();
     let mut needs_sqlite_fk_toggle = false;
 
@@ -429,7 +432,7 @@ pub fn render_native_ddl_sql(
     // SQLite forbids toggling PRAGMA foreign_keys inside an explicit transaction.
     let wrap_in_transaction = opts.wrap_in_transaction && !needs_sqlite_fk_toggle;
 
-    let tmpl = env
+    let tmpl = TEMPLATE_ENV
         .get_template("native_ddl")
         .map_err(|e| CfmsError::Database(format!("Failed to fetch SQL template: {e}")))?;
     tmpl.render(context! {
@@ -454,10 +457,6 @@ pub fn render_alembic_migration_script(
     audit: &RiskAuditReport,
     opts: &AlembicRenderOptions,
 ) -> Result<String> {
-    let mut env = Environment::new();
-    env.add_template("alembic_migration", ALEMBIC_MIGRATION_TEMPLATE)
-        .map_err(|e| CfmsError::Database(format!("Failed to load Alembic template: {e}")))?;
-
     let (upgrade_lines, downgrade_lines) = build_alembic_body_lines(plan, audit);
 
     let down_rev = opts
@@ -470,7 +469,7 @@ pub fn render_alembic_migration_script(
     };
     let revision_repr = format!("{:?}", opts.revision);
 
-    let tmpl = env
+    let tmpl = TEMPLATE_ENV
         .get_template("alembic_migration")
         .map_err(|e| CfmsError::Database(format!("Failed to fetch Alembic template: {e}")))?;
     tmpl.render(context! {
@@ -495,10 +494,21 @@ fn build_alembic_body_lines(
     let mut upgrade_lines = Vec::new();
     let mut downgrade_entries: Vec<Vec<String>> = Vec::new();
 
-    // Group contiguous batch-alterable operations per table so Alembic stays concise.
+    // Phase-grouped buckets so Alembic executes in valid dependency order:
+    // 1. Drop indexes
+    // 2. Pre-drop table constraints (DropForeignKey / DropUnique / DropCheck)
+    // 3. Drop tables
+    // 4. Create tables
+    // 5. Table column/constraint alterations (batch_alter_table)
+    // 6. Post-alter indexes, column comments, and SQLite rebuild notices
+    let mut drop_index_ops: Vec<(usize, &SchemaOp)> = Vec::new();
+    let mut pre_batch_up: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pre_batch_down: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut drop_table_ops: Vec<(usize, &SchemaOp)> = Vec::new();
+    let mut create_table_ops: Vec<(usize, &SchemaOp)> = Vec::new();
     let mut batch_up_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut batch_down_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut non_batch_ops: Vec<(usize, &SchemaOp)> = Vec::new();
+    let mut post_ops: Vec<(usize, &SchemaOp)> = Vec::new();
 
     for (idx, op) in plan.operations.iter().enumerate() {
         let risk_lines = audit
@@ -508,6 +518,50 @@ fn build_alembic_body_lines(
             .collect::<Vec<_>>();
 
         match op {
+            SchemaOp::DropIndex { .. } => drop_index_ops.push((idx, op)),
+            SchemaOp::DropTable { .. } => drop_table_ops.push((idx, op)),
+            SchemaOp::CreateTable { .. } => create_table_ops.push((idx, op)),
+            SchemaOp::CreateIndex { .. }
+            | SchemaOp::SetColumnCommentPg { .. }
+            | SchemaOp::SqliteRebuildTable { .. } => post_ops.push((idx, op)),
+            SchemaOp::DropForeignKey { table, fk } => {
+                let up = pre_batch_up.entry(table.clone()).or_default();
+                up.extend(risk_lines);
+                up.push(format!(
+                    "batch_op.drop_constraint({:?}, type_='foreignkey')",
+                    fk.effective_name(table, DatabaseKind::Postgresql)
+                ));
+                let dn = pre_batch_down.entry(table.clone()).or_default();
+                dn.push(format_alembic_batch_fk(table, fk));
+            }
+            SchemaOp::DropUnique { table, unique } => {
+                let up = pre_batch_up.entry(table.clone()).or_default();
+                up.extend(risk_lines);
+                up.push(format!(
+                    "batch_op.drop_constraint({:?}, type_='unique')",
+                    unique.effective_name(table, DatabaseKind::Postgresql)
+                ));
+                let dn = pre_batch_down.entry(table.clone()).or_default();
+                dn.push(format!(
+                    "batch_op.create_unique_constraint({:?}, {:?})",
+                    unique.effective_name(table, DatabaseKind::Postgresql),
+                    unique.columns
+                ));
+            }
+            SchemaOp::DropCheck { table, check } => {
+                let up = pre_batch_up.entry(table.clone()).or_default();
+                up.extend(risk_lines);
+                up.push(format!(
+                    "batch_op.drop_constraint({:?}, type_='check')",
+                    check.effective_name(table, DatabaseKind::Postgresql)
+                ));
+                let dn = pre_batch_down.entry(table.clone()).or_default();
+                dn.push(format!(
+                    "batch_op.create_check_constraint({:?}, {:?})",
+                    check.effective_name(table, DatabaseKind::Postgresql),
+                    check.expression
+                ));
+            }
             SchemaOp::AddColumn { table, column } => {
                 let up = batch_up_by_table.entry(table.clone()).or_default();
                 up.extend(risk_lines);
@@ -594,20 +648,6 @@ fn build_alembic_body_lines(
                     unique.effective_name(table, DatabaseKind::Postgresql)
                 ));
             }
-            SchemaOp::DropUnique { table, unique } => {
-                let up = batch_up_by_table.entry(table.clone()).or_default();
-                up.extend(risk_lines);
-                up.push(format!(
-                    "batch_op.drop_constraint({:?}, type_='unique')",
-                    unique.effective_name(table, DatabaseKind::Postgresql)
-                ));
-                let dn = batch_down_by_table.entry(table.clone()).or_default();
-                dn.push(format!(
-                    "batch_op.create_unique_constraint({:?}, {:?})",
-                    unique.effective_name(table, DatabaseKind::Postgresql),
-                    unique.columns
-                ));
-            }
             SchemaOp::AddCheck { table, check } => {
                 let up = batch_up_by_table.entry(table.clone()).or_default();
                 up.extend(risk_lines);
@@ -622,20 +662,6 @@ fn build_alembic_body_lines(
                     check.effective_name(table, DatabaseKind::Postgresql)
                 ));
             }
-            SchemaOp::DropCheck { table, check } => {
-                let up = batch_up_by_table.entry(table.clone()).or_default();
-                up.extend(risk_lines);
-                up.push(format!(
-                    "batch_op.drop_constraint({:?}, type_='check')",
-                    check.effective_name(table, DatabaseKind::Postgresql)
-                ));
-                let dn = batch_down_by_table.entry(table.clone()).or_default();
-                dn.push(format!(
-                    "batch_op.create_check_constraint({:?}, {:?})",
-                    check.effective_name(table, DatabaseKind::Postgresql),
-                    check.expression
-                ));
-            }
             SchemaOp::AddForeignKey { table, fk, .. } => {
                 let up = batch_up_by_table.entry(table.clone()).or_default();
                 up.extend(risk_lines);
@@ -646,60 +672,74 @@ fn build_alembic_body_lines(
                     fk.effective_name(table, DatabaseKind::Postgresql)
                 ));
             }
-            SchemaOp::DropForeignKey { table, fk } => {
-                let up = batch_up_by_table.entry(table.clone()).or_default();
-                up.extend(risk_lines);
-                up.push(format!(
-                    "batch_op.drop_constraint({:?}, type_='foreignkey')",
-                    fk.effective_name(table, DatabaseKind::Postgresql)
-                ));
-                let dn = batch_down_by_table.entry(table.clone()).or_default();
-                dn.push(format_alembic_batch_fk(table, fk));
-            }
-            other => {
-                non_batch_ops.push((idx, other));
-            }
         }
     }
 
-    // Emit pre-drops, drop_table, create_table cleanly in order, then batch blocks, then indexes.
-    for (idx, op) in non_batch_ops {
+    // 1. Drop indexes
+    for (idx, op) in drop_index_ops {
         let risk_lines: Vec<String> = audit
             .comments_for_op(idx)
             .into_iter()
             .map(|c| format!("# {c}"))
             .collect();
-        match op {
-            SchemaOp::DropIndex { table, index } => {
-                upgrade_lines.extend(risk_lines);
-                upgrade_lines.push(format!("op.drop_index({:?}, table_name={table:?})", index.name));
-                downgrade_entries.push(vec![alembic_create_index(table, index)]);
-            }
-            SchemaOp::DropTable { table, .. } => {
-                upgrade_lines.extend(risk_lines);
-                upgrade_lines.push(format!("op.drop_table({:?})", table.name));
-                downgrade_entries.push(vec![format!(
-                    "# [IRREVERSIBLE] Recreating dropped table `{}` will NOT restore lost rows",
-                    table.name
-                )]);
-            }
-            SchemaOp::CreateTable { table, .. } => {
-                upgrade_lines.extend(risk_lines);
-                upgrade_lines.extend(alembic_create_table_lines(table));
-                downgrade_entries.push(vec![format!("op.drop_table({:?})", table.name)]);
-            }
-            SchemaOp::CreateIndex { table, index } => {
-                upgrade_lines.extend(risk_lines);
-                upgrade_lines.push(alembic_create_index(table, index));
-                downgrade_entries.push(vec![format!(
-                    "op.drop_index({:?}, table_name={table:?})",
-                    index.name
-                )]);
-            }
-            _ => {}
+        if let SchemaOp::DropIndex { table, index } = op {
+            upgrade_lines.extend(risk_lines);
+            upgrade_lines.push(format!("op.drop_index({:?}, table_name={table:?})", index.name));
+            downgrade_entries.push(vec![alembic_create_index(table, index)]);
         }
     }
 
+    // 2. Pre-drop table constraints (must precede DropTable)
+    for (table, stmts) in pre_batch_up {
+        upgrade_lines.push(format!(
+            "with op.batch_alter_table({table:?}, schema=None) as batch_op:"
+        ));
+        for line in stmts {
+            upgrade_lines.push(format!("    {line}"));
+        }
+    }
+    for (table, stmts) in pre_batch_down {
+        let mut block = vec![format!(
+            "with op.batch_alter_table({table:?}, schema=None) as batch_op:"
+        )];
+        for line in stmts.into_iter().rev() {
+            block.push(format!("    {line}"));
+        }
+        downgrade_entries.push(block);
+    }
+
+    // 3. Drop tables
+    for (idx, op) in drop_table_ops {
+        let risk_lines: Vec<String> = audit
+            .comments_for_op(idx)
+            .into_iter()
+            .map(|c| format!("# {c}"))
+            .collect();
+        if let SchemaOp::DropTable { table, .. } = op {
+            upgrade_lines.extend(risk_lines);
+            upgrade_lines.push(format!("op.drop_table({:?})", table.name));
+            downgrade_entries.push(vec![format!(
+                "# [IRREVERSIBLE] Recreating dropped table `{}` will NOT restore lost rows",
+                table.name
+            )]);
+        }
+    }
+
+    // 4. Create tables
+    for (idx, op) in create_table_ops {
+        let risk_lines: Vec<String> = audit
+            .comments_for_op(idx)
+            .into_iter()
+            .map(|c| format!("# {c}"))
+            .collect();
+        if let SchemaOp::CreateTable { table, .. } = op {
+            upgrade_lines.extend(risk_lines);
+            upgrade_lines.extend(alembic_create_table_lines(table));
+            downgrade_entries.push(vec![format!("op.drop_table({:?})", table.name)]);
+        }
+    }
+
+    // 5. Table column & constraint alterations (must precede CreateIndex)
     for (table, stmts) in batch_up_by_table {
         upgrade_lines.push(format!(
             "with op.batch_alter_table({table:?}, schema=None) as batch_op:"
@@ -708,8 +748,7 @@ fn build_alembic_body_lines(
             upgrade_lines.push(format!("    {line}"));
         }
     }
-
-    for (table, stmts) in batch_down_by_table.into_iter().rev() {
+    for (table, stmts) in batch_down_by_table {
         let mut block = vec![format!(
             "with op.batch_alter_table({table:?}, schema=None) as batch_op:"
         )];
@@ -717,6 +756,49 @@ fn build_alembic_body_lines(
             block.push(format!("    {line}"));
         }
         downgrade_entries.push(block);
+    }
+
+    // 6. Post-alter indexes, comments, and explicit SQLite rebuild notices
+    for (idx, op) in post_ops {
+        let risk_lines: Vec<String> = audit
+            .comments_for_op(idx)
+            .into_iter()
+            .map(|c| format!("# {c}"))
+            .collect();
+        match op {
+            SchemaOp::CreateIndex { table, index } => {
+                upgrade_lines.extend(risk_lines);
+                upgrade_lines.push(alembic_create_index(table, index));
+                downgrade_entries.push(vec![format!(
+                    "op.drop_index({:?}, table_name={table:?})",
+                    index.name
+                )]);
+            }
+            SchemaOp::SetColumnCommentPg {
+                table,
+                column,
+                comment,
+            } => {
+                upgrade_lines.extend(risk_lines);
+                upgrade_lines.push(format!(
+                    "op.execute({:?})",
+                    pg_comment_sql(table, column, comment.as_deref())
+                ));
+            }
+            SchemaOp::SqliteRebuildTable {
+                old_table,
+                reasons,
+                ..
+            } => {
+                upgrade_lines.extend(risk_lines);
+                upgrade_lines.push(format!(
+                    "# [NOTE] SQLite table rebuild coalesced for `{}` ({}); re-run `database diff` without SQLite rebuild coalescing if targeting Alembic batch_alter_table",
+                    old_table.name,
+                    reasons.join("; ")
+                ));
+            }
+            _ => {}
+        }
     }
 
     let downgrade_lines = downgrade_entries.into_iter().rev().flatten().collect();

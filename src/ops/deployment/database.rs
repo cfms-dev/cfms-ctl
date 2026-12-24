@@ -24,13 +24,10 @@ use super::repository::copy_file_atomic_with_retry;
 
 #[derive(Debug, Clone)]
 pub struct DatabaseUpgradePreflight {
-    pub dialect: DatabaseKind,
     pub source_head: String,
     pub target_head: String,
     pub live_revision: String,
     pub strategy: Option<UpgradeStrategy>,
-    pub planned_sql_count: usize,
-    pub dml_revisions: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -44,7 +41,6 @@ pub enum ResumeDbClassification {
 
 #[derive(Debug, Clone)]
 pub struct ResumeDbDiagnosis {
-    pub dialect: DatabaseKind,
     pub classification: ResumeDbClassification,
     pub drift: SchemaDriftReport,
 }
@@ -176,8 +172,6 @@ pub async fn preflight_upgrade_database(
 
     let mut warnings = Vec::new();
     let mut strategy = None;
-    let mut planned_sql_count = 0usize;
-    let mut dml_revisions = Vec::new();
 
     if source_head != target_head {
         if let Some(ddl_warn) = non_transactional_ddl_warning(dialect) {
@@ -226,11 +220,6 @@ pub async fn preflight_upgrade_database(
         };
         if let Ok(plan) = plan_hybrid_upgrade(&pool, Some(&staged_paths), &target_ir, &opts).await {
             strategy = Some(plan.strategy);
-            dml_revisions = plan
-                .dml_revisions
-                .iter()
-                .map(|(rev, _)| rev.clone())
-                .collect();
             if plan.strategy == UpgradeStrategy::DelegateAlembic {
                 // When data-DML scripts trigger Alembic delegation, native DDL diff ops
                 // will not be executed; surface only the Alembic-delegation notice.
@@ -243,9 +232,6 @@ pub async fn preflight_upgrade_database(
                     }
                 }
             } else {
-                if let Some(diff) = plan.diff_plan {
-                    planned_sql_count = diff.operations.len();
-                }
                 for f in &plan.risk_audit.findings {
                     warnings.push(format!("[{}] {}", f.level, f.summary));
                 }
@@ -255,13 +241,10 @@ pub async fn preflight_upgrade_database(
 
     pool.close().await;
     Ok(DatabaseUpgradePreflight {
-        dialect,
         source_head,
         target_head,
         live_revision: live_rev,
         strategy,
-        planned_sql_count,
-        dml_revisions,
         warnings,
     })
 }
@@ -579,7 +562,6 @@ pub async fn diagnose_resume_database(
     target_head: Option<&str>,
 ) -> Result<ResumeDbDiagnosis> {
     let pool = ctx.connect_db(paths).await?;
-    let dialect = pool.kind();
     let target_ir = extract_code_schema_ir(paths, ExtractorMode::Auto, None, None, false, true)
         .await
         .unwrap_or_else(|_| builtin_schema_ir(false));
@@ -606,7 +588,6 @@ pub async fn diagnose_resume_database(
     };
 
     Ok(ResumeDbDiagnosis {
-        dialect,
         classification,
         drift,
     })
@@ -673,7 +654,6 @@ mod tests {
             AlembicScriptMeta {
                 revision: "rev1".to_string(),
                 down_revisions: vec![],
-                file_path: PathBuf::from("1.py"),
                 has_data_dml: false,
                 dml_reasons: vec![],
             },
@@ -683,7 +663,6 @@ mod tests {
             AlembicScriptMeta {
                 revision: "rev2".to_string(),
                 down_revisions: vec!["rev1".to_string()],
-                file_path: PathBuf::from("2.py"),
                 has_data_dml: false,
                 dml_reasons: vec![],
             },
@@ -693,7 +672,6 @@ mod tests {
             AlembicScriptMeta {
                 revision: "rev3".to_string(),
                 down_revisions: vec!["rev2".to_string()],
-                file_path: PathBuf::from("3.py"),
                 has_data_dml: false,
                 dml_reasons: vec![],
             },

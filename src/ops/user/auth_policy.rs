@@ -4,8 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
-pub const LOGIN_DISALLOWED_METHODS: &[&str] = &["totp"];
-
 /// Purpose of an authentication policy row in `user_auth_policies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -365,7 +363,6 @@ pub fn ensure_authentication_available(
                 let method = chain[0].method.as_str();
                 if chain.iter().all(|s| s.method == method)
                     && method_supports_purpose(method, purpose)
-                    && !(purpose == AuthPurpose::Login && LOGIN_DISALLOWED_METHODS.contains(&method))
                     && can_complete_auth_chain(chain, credentials)
                 {
                     methods.insert(method.to_string());

@@ -561,22 +561,14 @@ pub async fn delete_id_batch(pool: &DbPool, ids: &[String]) -> Result<u64> {
         let sql = format!("DELETE FROM audit_entries WHERE id IN ({})", ph.join(", "));
         let affected = match pool {
             DbPool::Sqlite(p) => {
-                let mut conn = p.acquire().await?;
-                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                let mut tx = p.begin_with("BEGIN IMMEDIATE").await?;
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 for id in chunk {
                     q = q.bind(id.as_str());
                 }
-                match q.execute(&mut *conn).await {
-                    Ok(done) => {
-                        sqlx::query("COMMIT").execute(&mut *conn).await?;
-                        done.rows_affected()
-                    }
-                    Err(err) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                        return Err(err.into());
-                    }
-                }
+                let done = q.execute(&mut *tx).await?;
+                tx.commit().await?;
+                done.rows_affected()
             }
             DbPool::Mysql(p) => {
                 let mut tx = p.begin().await?;

@@ -142,8 +142,7 @@ pub fn plan_enable(
         .cloned()
         .collect();
     for id in active_closure {
-        if id != BUILTIN_EXTENSION_ID && !prev_set.contains(&id) && !dfs_target_postorder.contains(&id)
-        {
+        if id != BUILTIN_EXTENSION_ID && !prev_set.contains(&id) && !visited.contains(&id) {
             needed_priority.push(id);
         }
     }
@@ -283,7 +282,6 @@ pub struct ExtensionInstallPlan {
     pub version: String,
     pub target_directory: PathBuf,
     pub package_sha256: String,
-    pub server_version: DetectedServerVersion,
     pub warnings: Vec<String>,
 }
 
@@ -301,7 +299,6 @@ pub struct ExtensionUpgradePlan {
     pub auto_enabled: Vec<String>,
     pub config_changed: bool,
     pub candidate_doc: ConfigDocument,
-    pub server_version: DetectedServerVersion,
     pub warnings: Vec<String>,
 }
 
@@ -311,7 +308,6 @@ pub struct ExtensionLoadEntry {
     pub identifier: String,
     pub directory: PathBuf,
     pub entrypoint: PathBuf,
-    pub option_namespaces: Vec<String>,
 }
 
 /// Planned extension uninstallation (healthy or broken directory) computed before mutation.
@@ -454,7 +450,6 @@ pub fn plan_install(
         version: manifest.raw.extension.version.clone(),
         target_directory: catalog.extensions_root.join(id),
         package_sha256: package.package_sha256.clone(),
-        server_version,
         warnings,
     })
 }
@@ -648,7 +643,6 @@ pub fn plan_upgrade(
         auto_enabled,
         config_changed,
         candidate_doc,
-        server_version,
         warnings,
     })
 }
@@ -986,7 +980,6 @@ fn resolve_target_load_closure(
             identifier: ext.identifier.clone(),
             directory: ext.directory.clone(),
             entrypoint: ext.entrypoint.clone(),
-            option_namespaces: declared_option_namespaces(&ext.raw),
         });
         Ok(())
     }
@@ -1652,7 +1645,6 @@ mod tests {
             package_sha256: "a".repeat(64),
             manifest: dep_v2_manifest,
             member_count: 2,
-            declared_uncompressed_bytes: 64,
         };
 
         let break_err = plan_upgrade(&dep_v2_pkg, &catalog, &doc, &paths, &managed)
@@ -1671,7 +1663,6 @@ mod tests {
             package_sha256: "b".repeat(64),
             manifest: max_ver_manifest,
             member_count: 2,
-            declared_uncompressed_bytes: 64,
         };
 
         let compat_err = plan_upgrade(&max_ver_pkg, &catalog, &doc, &paths, &managed)
@@ -1894,7 +1885,6 @@ mod tests {
             package_sha256: "a".repeat(64),
             manifest: new_pkg_manifest,
             member_count: 2,
-            declared_uncompressed_bytes: 64,
         };
 
         let upgrade_manifest = crate::ops::extension::catalog::parse_extension_manifest_str(
@@ -1909,7 +1899,6 @@ mod tests {
             package_sha256: "b".repeat(64),
             manifest: upgrade_manifest,
             member_count: 2,
-            declared_uncompressed_bytes: 64,
         };
 
         std::fs::remove_file(dir.path().join("src/include/config/constants.py"))

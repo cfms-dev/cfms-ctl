@@ -1,7 +1,6 @@
 //! Multi-dialect (`SQLite`, `MySQL`, `PostgreSQL`) persistence helpers for `cfms-ctl user`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 use sqlx::mysql::MySqlRow;
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::SqliteRow;
@@ -35,7 +34,6 @@ pub struct UserRow {
     pub id: Uuid,
     pub username: String,
     pub status: i32,
-    pub secret_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -317,9 +315,7 @@ fn placeholders_from(kind: DatabaseKind, start_idx: usize, count: usize) -> Stri
 }
 
 pub fn now_unix_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+    crate::core::time::now_unix_seconds()
 }
 
 /// Verify required auth/user tables, columns, and `alembic_version` parity before user ops.
@@ -380,7 +376,7 @@ pub async fn fetch_user_by_username(
     let kind = exec.kind();
     let suffix = exec.for_update_suffix();
     let ph = placeholders_from(kind, 1, 1);
-    let sql = format!("SELECT id, username, status, secret_key FROM users WHERE username = {ph}{suffix}");
+    let sql = format!("SELECT id, username, status FROM users WHERE username = {ph}{suffix}");
     let mut rows = exec_fetch_all!(exec, sql, |q| q.bind(username), decode_user_row);
     Ok(rows.pop())
 }
@@ -392,39 +388,21 @@ pub async fn fetch_all_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<(Uuid, Stri
     Ok(exec_fetch_all!(exec, sql, |q| q, decode_user_id_name_row))
 }
 
-/// Count users matching optional username (for read-only `--dry-run`).
-pub async fn count_target_users(pool: &DbPool, username: Option<&str>) -> Result<u64> {
-    let cnt: i64 = match (pool, username) {
-        (DbPool::Sqlite(p), None) => {
+/// Count all users in `users` (for read-only `--dry-run`).
+pub async fn count_all_users(pool: &DbPool) -> Result<u64> {
+    let cnt: i64 = match pool {
+        DbPool::Sqlite(p) => {
             sqlx::query_scalar("SELECT COUNT(*) FROM users")
                 .fetch_one(p)
                 .await?
         }
-        (DbPool::Mysql(p), None) => {
+        DbPool::Mysql(p) => {
             sqlx::query_scalar("SELECT COUNT(*) FROM users")
                 .fetch_one(p)
                 .await?
         }
-        (DbPool::Postgres(p), None) => {
+        DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT COUNT(*) FROM users")
-                .fetch_one(p)
-                .await?
-        }
-        (DbPool::Sqlite(p), Some(u)) => {
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = ?")
-                .bind(u)
-                .fetch_one(p)
-                .await?
-        }
-        (DbPool::Mysql(p), Some(u)) => {
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = ?")
-                .bind(u)
-                .fetch_one(p)
-                .await?
-        }
-        (DbPool::Postgres(p), Some(u)) => {
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
-                .bind(u)
                 .fetch_one(p)
                 .await?
         }
@@ -469,7 +447,7 @@ pub async fn fetch_users_by_ids(exec: &mut DbExec<'_>, user_ids: &[Uuid]) -> Res
     exec_fetch_chunked_uuids!(
         exec,
         user_ids,
-        "SELECT id, username, status, secret_key FROM users WHERE id IN",
+        "SELECT id, username, status FROM users WHERE id IN",
         "ORDER BY id",
         decode_user_row
     )
@@ -561,7 +539,6 @@ where
         id: r.get_uuid("id")?,
         username: r.try_get("username")?,
         status: r.try_get("status")?,
-        secret_key: r.try_get("secret_key")?,
     })
 }
 

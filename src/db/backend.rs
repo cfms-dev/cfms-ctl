@@ -55,21 +55,28 @@ impl DbPool {
         match config.kind {
             DatabaseKind::Sqlite => {
                 let db_path = paths.resolve_sqlite_path(&config.file);
-                let options = if config.file == ":memory:" {
-                    SqliteConnectOptions::from_str("sqlite::memory:")
-                        .map_err(|e| CfmsError::Database(e.to_string()))?
+                let (options, max_connections) = if config.file == ":memory:" {
+                    (
+                        SqliteConnectOptions::from_str("sqlite::memory:")
+                            .map_err(|e| CfmsError::Database(e.to_string()))?
+                            .foreign_keys(true),
+                        1,
+                    )
                 } else {
-                    SqliteConnectOptions::new()
-                        .filename(&db_path)
-                        .create_if_missing(true)
-                        .foreign_keys(true)
-                        .busy_timeout(Duration::from_secs(30))
-                        .journal_mode(SqliteJournalMode::Wal)
-                        .synchronous(SqliteSynchronous::Normal)
+                    (
+                        SqliteConnectOptions::new()
+                            .filename(&db_path)
+                            .create_if_missing(true)
+                            .foreign_keys(true)
+                            .busy_timeout(Duration::from_secs(30))
+                            .journal_mode(SqliteJournalMode::Wal)
+                            .synchronous(SqliteSynchronous::Normal),
+                        5,
+                    )
                 };
 
                 let pool = SqlitePoolOptions::new()
-                    .max_connections(5)
+                    .max_connections(max_connections)
                     .acquire_timeout(Duration::from_secs(30))
                     .connect_with(options)
                     .await?;
@@ -86,7 +93,7 @@ impl DbPool {
                     .host(&config.host)
                     .port(config.port)
                     .username(&config.username)
-                    .password(&config.password)
+                    .password(config.password.as_str())
                     .database(&config.name)
                     .charset(&config.charset);
 
@@ -102,7 +109,7 @@ impl DbPool {
                     .host(&config.host)
                     .port(config.port)
                     .username(&config.username)
-                    .password(&config.password)
+                    .password(config.password.as_str())
                     .database(&config.name);
 
                 let pool = PgPoolOptions::new()

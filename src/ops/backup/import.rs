@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use bytes::Bytes;
-use chrono::Utc;
+use crate::core::time::now_unix_seconds;
 use serde::Serialize;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -28,7 +28,7 @@ use crate::db::schema::{
 };
 use crate::db::transfer::{
     DEFERRED_UPDATE_BATCH_SIZE, SqlValue, TargetTx, TransferColumn, active_schema_subset,
-    apply_deferred_update_batch, count_table_rows, insert_batch, insert_batch_size,
+    apply_deferred_update_batch, insert_batch, insert_batch_size,
     sync_target_sequences,
 };
 use crate::ops::AppContext;
@@ -262,7 +262,7 @@ pub async fn run_import(ctx: &AppContext, args: BackupImportArgs) -> Result<()> 
             db_cfg.kind
         )
     };
-    confirm_or_abort(&confirm_prompt, ctx.global.yes)?;
+    confirm_or_abort(&confirm_prompt, ctx.global.yes, ctx.ui.format())?;
 
     if manifest.components.iter().any(|c| c == "configuration") {
         validate_config_sections_mutable(&config, &manifest.configuration)?;
@@ -435,13 +435,12 @@ async fn execute_transactional_import<R: std::io::Read>(
         let deferred_cols_by_table =
             build_deferred_column_map(&import_subset_ir, pool.kind(), coupled);
 
-        let transfer_cols_map = build_transfer_columns_map(manifest)?;
+        let transfer_cols_map = build_transfer_columns_map(manifest);
         let mut deferred_pairs: DeferredPairMap = BTreeMap::new();
         let mut saw_server_name_option = false;
 
         let commit_concurrency = storage.recommended_concurrency().max(1);
         let mut checked_absent_paths: HashSet<String> = HashSet::new();
-        let mut seen_blob_paths: HashSet<String> = HashSet::new();
         let mut completed_blob_paths: HashMap<u64, String> = HashMap::new();
         let mut restored_files_count = 0usize;
         let mut blob_bytes = 0u64;
@@ -491,11 +490,6 @@ async fn execute_transactional_import<R: std::io::Read>(
                     blob_id,
                     storage_path,
                 } => {
-                    if !seen_blob_paths.insert(storage_path.clone()) {
-                        return Err(CfmsError::ArchiveIntegrity(format!(
-                            "Duplicate blob target path '{storage_path}' in archive"
-                        )));
-                    }
                     pb.set_message(format!("Restoring blob '{storage_path}'"));
                     let staged = storage
                         .begin_staged_write(
@@ -793,15 +787,25 @@ async fn prepare_target_database(
         full_target_ir.tables.keys().cloned().collect();
     tables_to_check_empty.extend(known_extra_exts);
     for tbl in tables_to_check_empty {
-        let cnt = count_table_rows(pool, &tbl).await?;
-        if cnt > 0 {
+        if table_has_any_row(pool, &tbl).await? {
             return Err(CfmsError::Backup(format!(
-                "Target database must be completely empty before import (table '{tbl}' already contains {cnt} row(s))"
+                "Target database must be completely empty before import (table '{tbl}' is not empty)"
             )));
         }
     }
 
     Ok((full_target_ir, Vec::new(), legacy_014_upgrade))
+}
+
+async fn table_has_any_row(pool: &DbPool, table_name: &str) -> Result<bool> {
+    let q = crate::db::transfer::quote_ident(pool.kind(), table_name);
+    let sql = format!("SELECT 1 FROM {q} LIMIT 1");
+    let found: Option<i32> = match pool {
+        DbPool::Sqlite(p) => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_optional(p).await?,
+        DbPool::Mysql(p) => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_optional(p).await?,
+        DbPool::Postgres(p) => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_optional(p).await?,
+    };
+    Ok(found.is_some())
 }
 
 fn build_import_subset_ir(target_ir: &SchemaIr, manifest: &ManifestHeader) -> Result<SchemaIr> {
@@ -838,7 +842,7 @@ fn build_deferred_column_map(
 
 fn build_transfer_columns_map(
     manifest: &ManifestHeader,
-) -> Result<BTreeMap<String, Vec<TransferColumn>>> {
+) -> BTreeMap<String, Vec<TransferColumn>> {
     let mut map = BTreeMap::new();
     for (name, spec) in &manifest.tables {
         let cols = spec
@@ -848,7 +852,7 @@ fn build_transfer_columns_map(
             .collect();
         map.insert(name.clone(), cols);
     }
-    Ok(map)
+    map
 }
 
 type TableInsertMetadata<'a> = (&'a [TransferColumn], Option<usize>, Vec<(usize, String)>);
@@ -1090,7 +1094,7 @@ async fn insert_default_server_name_option(
         CfmsError::ArchiveIntegrity("Missing 'options' schema in archive manifest".to_string())
     })?;
     let (val_type, encoded_val) = encode_option_value(&json!("CFMS WebSocket Server"))?;
-    let now = Utc::now().timestamp() as f64;
+    let now = now_unix_seconds();
 
     let mut cols = Vec::with_capacity(spec.columns.len());
     let mut row = Vec::with_capacity(spec.columns.len());

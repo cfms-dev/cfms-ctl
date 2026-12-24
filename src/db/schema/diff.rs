@@ -371,17 +371,9 @@ pub fn diff_schemas(
         }
     }
 
-    // 2. Dropped tables (in reverse topological order) + FKs targeting them.
+    // 2. Dropped tables (in reverse topological order).
     for tname in &drop_plan.drop_order {
         if let Some(table) = dropped_map.get(tname) {
-            for col_fk in &table.foreign_keys {
-                if !dropped_table_names.contains(col_fk.ref_table.as_str())
-                    && effective_dialect != DatabaseKind::Sqlite
-                {
-                    // Dropped child table FKs vanish with DROP TABLE; surviving child FKs referencing
-                    // dropped parent must be dropped beforehand if not handled above.
-                }
-            }
             drop_table_ops.push(SchemaOp::DropTable {
                 table: table.clone(),
                 cascade: effective_dialect == DatabaseKind::Postgresql,
@@ -834,15 +826,38 @@ fn requires_sqlite_rebuild(
                         .foreign_keys
                         .iter()
                         .any(|f| f.columns.contains(&column.name))
-                    || old_table
-                        .indexes
-                        .iter()
-                        .any(|i| i.expressions.iter().any(|e| e.contains(&column.name)));
+                    || old_table.indexes.iter().any(|i| {
+                        i.expressions
+                            .iter()
+                            .any(|e| sql_expr_mentions_ident(e, &column.name))
+                    });
                 if referenced_in_old {
                     return true;
                 }
             }
             _ => {}
+        }
+    }
+    false
+}
+
+fn sql_expr_mentions_ident(expr: &str, ident: &str) -> bool {
+    let target = ident.to_ascii_lowercase();
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if expr[start..i].eq_ignore_ascii_case(&target) {
+                return true;
+            }
+        } else {
+            i += 1;
         }
     }
     false

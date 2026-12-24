@@ -29,7 +29,6 @@ use super::models::{
 #[derive(Debug, Clone)]
 pub struct StoredReleaseHandle {
     pub summary: StoredReleaseSummary,
-    pub root_dir: PathBuf,
     pub release_dir: PathBuf,
     pub state_dir: PathBuf,
     pub manifest: ValidatedManifest,
@@ -392,11 +391,16 @@ pub fn list_stored_releases(
     }
 
     // Sort newest version / newest mtime first so `--keep N` retains the freshest releases.
-    summaries.sort_by(|a, b| {
-        let va = a.version.as_deref().and_then(|v| CfmsServerVersion::parse(v).ok());
-        let vb = b.version.as_deref().and_then(|v| CfmsServerVersion::parse(v).ok());
+    let mut keyed: Vec<(Option<CfmsServerVersion>, StoredReleaseSummary)> = summaries
+        .into_iter()
+        .map(|s| {
+            let ver = s.version.as_deref().and_then(|v| CfmsServerVersion::parse(v).ok());
+            (ver, s)
+        })
+        .collect();
+    keyed.sort_by(|(va, a), (vb, b)| {
         match (vb, va) {
-            (Some(vb), Some(va)) => vb.cmp(&va),
+            (Some(vb), Some(va)) => vb.cmp(va),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
@@ -404,6 +408,7 @@ pub fn list_stored_releases(
         .then_with(|| b.created_epoch_secs.cmp(&a.created_epoch_secs))
         .then_with(|| a.release_id.cmp(&b.release_id))
     });
+    let summaries: Vec<StoredReleaseSummary> = keyed.into_iter().map(|(_, s)| s).collect();
 
     Ok(summaries)
 }
@@ -589,7 +594,6 @@ pub fn resolve_stored_release(
 
     Ok(StoredReleaseHandle {
         summary,
-        root_dir,
         release_dir,
         state_dir,
         manifest,
@@ -607,7 +611,6 @@ pub fn snapshot_active_release(
     fs::create_dir_all(&base_versions)?;
 
     let final_dir = base_versions.join(&validated.release_id);
-    let release_target = final_dir.join(RELEASE_SUBDIR);
 
     if final_dir.exists() {
         // Refresh saved `state/` cleanly while preserving verified immutable `release/` if intact.
@@ -661,7 +664,6 @@ pub fn snapshot_active_release(
         return Err(CfmsError::Io(err));
     }
 
-    let _ = release_target;
     Ok(final_dir)
 }
 
@@ -839,35 +841,38 @@ pub fn apply_swap_with_journal(
     let mut files_to_write = Vec::new();
     for (rel_posix, target_hash) in &target_manifest.manifest.files {
         let dest = paths.project_root.join(rel_posix);
-        if dest.exists() {
-            let meta = fs::symlink_metadata(&dest)?;
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(CfmsError::ArchiveIntegrity(format!(
-                    "Refusing to overwrite symlink or junction '{}' in workspace",
-                    dest.display()
-                )));
-            }
-            if meta.is_file() {
-                if let Ok((existing_hash, _)) = hash_file_sha256(&dest)
-                    && &existing_hash == target_hash
-                    && source_manifest
-                        .and_then(|s| s.manifest.files.get(rel_posix))
-                        .is_some_and(|h| h == target_hash)
-                {
-                    continue; // Identical file already in place.
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(CfmsError::ArchiveIntegrity(format!(
+                        "Refusing to overwrite symlink or junction '{}' in workspace",
+                        dest.display()
+                    )));
                 }
-                backup_rel_file(&dest, &backup_dir, rel_posix)?;
-                backed_up_files.push(rel_posix.clone());
-                updated_count += 1;
-            } else {
-                return Err(CfmsError::ArchiveIntegrity(format!(
-                    "Workspace path conflict at '{}': expected file",
-                    dest.display()
-                )));
+                if meta.is_file() {
+                    if let Ok((existing_hash, _)) = hash_file_sha256(&dest)
+                        && &existing_hash == target_hash
+                        && source_manifest
+                            .and_then(|s| s.manifest.files.get(rel_posix))
+                            .is_some_and(|h| h == target_hash)
+                    {
+                        continue; // Identical file already in place.
+                    }
+                    backup_rel_file(&dest, &backup_dir, rel_posix)?;
+                    backed_up_files.push(rel_posix.clone());
+                    updated_count += 1;
+                } else {
+                    return Err(CfmsError::ArchiveIntegrity(format!(
+                        "Workspace path conflict at '{}': expected file",
+                        dest.display()
+                    )));
+                }
             }
-        } else {
-            added_files.push(rel_posix.clone());
-            added_count += 1;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                added_files.push(rel_posix.clone());
+                added_count += 1;
+            }
+            Err(err) => return Err(CfmsError::Io(err)),
         }
         files_to_write.push(rel_posix.clone());
     }

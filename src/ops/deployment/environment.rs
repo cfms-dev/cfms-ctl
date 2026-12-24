@@ -183,8 +183,9 @@ pub async fn sync_python_environment(
     if let Some(ref lock_path) = plan.effective_requirements_lock {
         let content = fs::read_to_string(lock_path)?;
         if !content.trim().is_empty() {
-            let venv_python = if project_venv_python(paths).is_file() {
-                project_venv_python(paths)
+            let candidate_venv = project_venv_python(paths);
+            let venv_python = if candidate_venv.is_file() {
+                candidate_venv
             } else if let Some(first) = discover_python_candidates(paths).into_iter().next() {
                 first.program
             } else {

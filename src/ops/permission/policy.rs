@@ -1,7 +1,6 @@
 //! Retention policy loading, CLI override resolution, and authoritative database UTC clock
 //! for `cfms-ctl permission purge-expired`.
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::permission::PermissionPurgeExpiredArgs;
@@ -18,7 +17,7 @@ pub const MAX_RETENTION_DAYS: u64 = 36_500;
 pub const MAX_BATCH_SIZE: usize = 100_000;
 
 /// Retention policy values stored in `options` under `identity.permission_retention`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PermissionRetentionPolicy {
     pub retention_days: u64,
     pub batch_size: usize,
@@ -34,8 +33,7 @@ impl Default for PermissionRetentionPolicy {
 }
 
 /// Source describing how the effective purge cutoff was derived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffSource {
     DbPolicy,
     CliRetentionDays,

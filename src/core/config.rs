@@ -3,11 +3,10 @@
 //! Uses `toml_edit::DocumentMut` so unknown sections added by newer CFMS
 //! server versions are preserved verbatim without failing validation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Key, Table, TableLike, Value};
 use zeroize::Zeroizing;
 use crate::core::atomic::write_with_timestamped_backup;
@@ -20,7 +19,7 @@ const DEFAULT_S3_MAX_POOL_CONNECTIONS: usize = 64;
 
 /// Zeroizing secret wrapper whose [`fmt::Debug`] and [`fmt::Display`] implementations never leak
 /// credential material.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RedactedSecret(Zeroizing<String>);
 
 impl RedactedSecret {
@@ -35,11 +34,12 @@ impl RedactedSecret {
     }
 }
 
-impl Deref for RedactedSecret {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
+impl<'de> Deserialize<'de> for RedactedSecret {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -156,7 +156,7 @@ pub struct S3SectionSummary {
 
 /// Minimal typed `[database]` section extracted from `config.toml`.
 /// Unknown fields in `[database]` are tolerated and ignored during extraction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseSectionConfig {
     #[serde(rename = "type")]
     pub kind: DatabaseKind,
@@ -169,13 +169,42 @@ pub struct DatabaseSectionConfig {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
-    pub password: String,
+    pub password: RedactedSecret,
     #[serde(default = "default_db_name")]
     pub name: String,
     #[serde(default = "default_charset")]
     pub charset: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl DatabaseSectionConfig {
+    /// Non-sensitive summary safe for JSON serialization and terminal diagnostics.
+    #[must_use]
+    pub fn summary(&self) -> DatabaseSectionSummary {
+        DatabaseSectionSummary {
+            kind: self.kind,
+            file: self.file.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            has_password: !self.password.as_str().is_empty(),
+            name: self.name.clone(),
+            charset: self.charset.clone(),
+        }
+    }
+}
+
+/// Redacted `[database]` configuration metadata safe to embed in diagnostic JSON/human reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DatabaseSectionSummary {
+    #[serde(rename = "type")]
+    pub kind: DatabaseKind,
+    pub file: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+    pub name: String,
+    pub charset: String,
 }
 
 fn default_sqlite_file() -> String {
@@ -330,7 +359,7 @@ pub struct ServerConfigSummary {
     pub has_secret_key: bool,
     pub has_pepper: bool,
     pub enabled_extensions: Vec<String>,
-    pub database: DatabaseSectionConfig,
+    pub database: DatabaseSectionSummary,
     pub storage_provider: StorageProviderKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s3: Option<S3SectionSummary>,
@@ -442,155 +471,20 @@ impl ConfigDocument {
 
     /// Extract the `[database]` section without validating unrelated sections.
     pub fn database_config(&self) -> Result<DatabaseSectionConfig> {
-        let Some(db_item) = self.doc.get("database") else {
-            return Err(CfmsError::Config(
-                "Configuration is missing required [database] table".to_string(),
-            ));
-        };
-        let db_toml_str = db_item.to_string();
-        toml::from_str::<DatabaseSectionConfig>(&db_toml_str).map_err(|e| {
-            CfmsError::Config(format!("Invalid [database] configuration in '{}': {e}", self.path.display()))
-        })
+        database_config_from_doc(&self.doc, &self.path)
     }
 
     /// Extract the active `[provider].storage` kind (defaults to `local` when omitted).
     pub fn storage_provider(&self) -> Result<StorageProviderKind> {
-        let Some(provider_item) = self.doc.get("provider") else {
-            return Ok(StorageProviderKind::Local);
-        };
-        let Some(provider_tbl) = provider_item.as_table_like() else {
-            return Err(CfmsError::Config(
-                "Configuration section 'provider' must be a table".to_string(),
-            ));
-        };
-        let Some(storage_item) = provider_tbl.get("storage") else {
-            return Ok(StorageProviderKind::Local);
-        };
-        let Some(storage_kind) = storage_item.as_str() else {
-            return Err(CfmsError::Config(
-                "Configuration key 'provider.storage' must be a string".to_string(),
-            ));
-        };
-        match storage_kind {
-            "local" => Ok(StorageProviderKind::Local),
-            "s3" => Ok(StorageProviderKind::S3),
-            other => Err(CfmsError::Config(format!(
-                "Unsupported storage provider '{other}' in 'provider.storage' (expected 'local' or 's3')"
-            ))),
-        }
+        storage_provider_from_doc(&self.doc)
     }
 
     /// Extract and validate `[s3]` if the section is present in `config.toml`.
     /// Allows empty `s3.bucket` when `[provider].storage` is `local` (matching `config.toml.sample`),
     /// while strictly validating types, endpoint URL syntax, addressing style, pool size, and
     /// credential pairing.
-    pub fn s3_config_optional(&self) -> Result<Option<S3SectionConfig>> {
-        let Some(s3_item) = self.doc.get("s3") else {
-            return Ok(None);
-        };
-        let Some(s3_tbl) = s3_item.as_table_like() else {
-            return Err(CfmsError::Config(
-                "Configuration section 's3' must be a table".to_string(),
-            ));
-        };
-
-        let bucket = optional_table_string(s3_tbl, "s3", "bucket")?
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-
-        let endpoint_url = match optional_table_string(s3_tbl, "s3", "endpoint_url")? {
-            Some(raw) if !raw.trim().is_empty() => {
-                let trimmed = raw.trim().to_string();
-                validate_s3_endpoint_url(&trimmed)?;
-                Some(trimmed)
-            }
-            _ => None,
-        };
-
-        let access_key_id = optional_table_string(s3_tbl, "s3", "access_key_id")?
-            .filter(|s| !s.is_empty());
-        let secret_access_key = optional_table_string(s3_tbl, "s3", "secret_access_key")?
-            .filter(|s| !s.is_empty())
-            .map(RedactedSecret::new);
-        let session_token = optional_table_string(s3_tbl, "s3", "session_token")?
-            .filter(|s| !s.is_empty())
-            .map(RedactedSecret::new);
-
-        if access_key_id.is_some() != secret_access_key.is_some() {
-            return Err(CfmsError::Config(
-                "s3.access_key_id and s3.secret_access_key must be configured together"
-                    .to_string(),
-            ));
-        }
-        if session_token.is_some() && access_key_id.is_none() {
-            return Err(CfmsError::Config(
-                "s3.session_token requires explicit access key credentials".to_string(),
-            ));
-        }
-
-        let region_name = optional_table_string(s3_tbl, "s3", "region_name")?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let addressing_style = match optional_table_string(s3_tbl, "s3", "addressing_style")? {
-            None => S3AddressingStyle::Auto,
-            Some(raw) => match raw.as_str() {
-                "auto" => S3AddressingStyle::Auto,
-                "virtual" => S3AddressingStyle::Virtual,
-                "path" => S3AddressingStyle::Path,
-                other => {
-                    return Err(CfmsError::Config(format!(
-                        "Unsupported s3.addressing_style '{other}' (expected 'auto', 'virtual', or 'path')"
-                    )));
-                }
-            },
-        };
-
-        let max_pool_connections = match s3_tbl.get("max_pool_connections") {
-            Some(item) => {
-                let Some(val) = item.as_integer() else {
-                    return Err(CfmsError::Config(
-                        "Configuration key 's3.max_pool_connections' must be a positive integer"
-                            .to_string(),
-                    ));
-                };
-                if val < 1 {
-                    return Err(CfmsError::Config(
-                        "Configuration key 's3.max_pool_connections' must be >= 1".to_string(),
-                    ));
-                }
-                usize::try_from(val).map_err(|_| {
-                    CfmsError::Config(
-                        "Configuration key 's3.max_pool_connections' exceeds platform range"
-                            .to_string(),
-                    )
-                })?
-            }
-            None => self.default_s3_pool_connections(),
-        };
-
-        Ok(Some(S3SectionConfig {
-            bucket,
-            endpoint_url,
-            access_key_id,
-            secret_access_key,
-            session_token,
-            region_name,
-            addressing_style,
-            max_pool_connections,
-        }))
-    }
-
-    fn default_s3_pool_connections(&self) -> usize {
-        self.doc
-            .get("server")
-            .and_then(|v| v.as_table_like())
-            .and_then(|srv| srv.get("admission_control"))
-            .and_then(|v| v.as_table_like())
-            .and_then(|ac| ac.get("max_connections"))
-            .and_then(|v| v.as_integer())
-            .and_then(|n| if n > 0 { usize::try_from(n).ok() } else { None })
-            .unwrap_or(DEFAULT_S3_MAX_POOL_CONNECTIONS)
+    pub(crate) fn s3_config_optional(&self) -> Result<Option<S3SectionConfig>> {
+        s3_config_optional_from_doc(&self.doc)
     }
 
     /// Extract and strictly validate `[s3]` settings required when `[provider].storage = "s3"`.
@@ -612,7 +506,7 @@ impl ConfigDocument {
 
     /// Extract a diagnostic summary from `config.toml` using open-world parsing.
     pub fn summary(&self) -> Result<ServerConfigSummary> {
-        let database = self.database_config()?;
+        let database = self.database_config()?.summary();
         let storage_provider = self.storage_provider()?;
         let s3 = match storage_provider {
             StorageProviderKind::S3 => Some(self.s3_config()?.summary()),
@@ -704,13 +598,8 @@ impl ConfigDocument {
         let mut candidate = self.doc.clone();
         candidate["database"] = cloned_db;
 
-        let candidate_wrapper = Self {
-            path: self.path.clone(),
-            raw_source: self.raw_source.clone(),
-            doc: candidate,
-        };
-        candidate_wrapper.validate_structural_baseline()?;
-        self.doc = candidate_wrapper.doc;
+        validate_structural_baseline_doc(&candidate, &self.path)?;
+        self.doc = candidate;
         Ok(())
     }
 
@@ -824,9 +713,9 @@ impl ConfigDocument {
         for req in &requested_removals {
             let exists_in_current = has_dotted_path(candidate.as_table(), req);
             let is_template_external = !has_dotted_path(template.doc.as_table(), req)
-                && (unknown_roots
-                    .iter()
-                    .any(|u| req == u || req.starts_with(&format!("{u}.")))
+                && (unknown_roots.iter().any(|u| {
+                    req == u || req.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('.'))
+                })
                     || is_unmanaged_extension_path(req));
             if !exists_in_current || !is_template_external {
                 invalid_removals.push(req.clone());
@@ -865,12 +754,7 @@ impl ConfigDocument {
             &mut preserved_paths,
         )?;
 
-        let candidate_wrapper = Self {
-            path: self.path.clone(),
-            raw_source: self.raw_source.clone(),
-            doc: candidate,
-        };
-        candidate_wrapper.validate_structural_baseline()?;
+        validate_structural_baseline_doc(&candidate, &self.path)?;
 
         added_paths.sort();
         let mut removed_paths = selected_removals;
@@ -879,7 +763,7 @@ impl ConfigDocument {
 
         let changed = !added_paths.is_empty() || !removed_paths.is_empty();
         if changed {
-            self.doc = candidate_wrapper.doc;
+            self.doc = candidate;
         }
 
         Ok(TemplateSyncPlan {
@@ -987,7 +871,8 @@ impl ConfigDocument {
                 conflicts.retain(|c| {
                     !(c.kind == ConfigMergeConflictKind::ModifyDelete
                         && pruned_set.iter().any(|p| {
-                            c.path == *p || c.path.starts_with(&format!("{p}."))
+                            c.path == *p
+                                || c.path.strip_prefix(*p).is_some_and(|r| r.starts_with('.'))
                         }))
                 });
                 warnings = conflicts
@@ -1005,12 +890,7 @@ impl ConfigDocument {
             &mut preserved_paths,
         );
 
-        let candidate_wrapper = Self {
-            path: self.path.clone(),
-            raw_source: self.raw_source.clone(),
-            doc: candidate,
-        };
-        candidate_wrapper.validate_structural_baseline()?;
+        validate_structural_baseline_doc(&candidate, &self.path)?;
 
         added_paths.sort();
         added_paths.dedup();
@@ -1025,7 +905,7 @@ impl ConfigDocument {
         let changed =
             !added_paths.is_empty() || !updated_paths.is_empty() || !removed_paths.is_empty();
         if changed {
-            self.doc = candidate_wrapper.doc;
+            self.doc = candidate;
         }
 
         Ok(TemplateSyncPlan {
@@ -1043,29 +923,205 @@ impl ConfigDocument {
     }
 
     /// Validate minimal structural invariants required by `cfms-ctl` (`[security]`, `[database]`, `[provider]`/`[s3]`).
-    pub fn validate_structural_baseline(&self) -> Result<()> {
-        if let Some(sec_item) = self.doc.get("security")
-            && !sec_item.is_table_like()
-        {
-            return Err(CfmsError::Config(
-                "Configuration section 'security' must be a table".to_string(),
-            ));
-        }
-
-        // Verify that the minimal [database] connection table required by cfms-ctl is well-formed.
-        let _ = self.database_config()?;
-
-        // Align [provider] / [s3] structural invariants with server deployment rules.
-        match self.storage_provider()? {
-            StorageProviderKind::S3 => {
-                let _ = self.s3_config()?;
-            }
-            StorageProviderKind::Local => {
-                let _ = self.s3_config_optional()?;
-            }
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn validate_structural_baseline(&self) -> Result<()> {
+        validate_structural_baseline_doc(&self.doc, &self.path)
     }
+}
+
+fn database_config_from_doc(doc: &DocumentMut, path: &Path) -> Result<DatabaseSectionConfig> {
+    let Some(db_item) = doc.get("database") else {
+        return Err(CfmsError::Config(
+            "Configuration is missing required [database] table".to_string(),
+        ));
+    };
+    let Some(db_table_like) = db_item.as_table_like() else {
+        return Err(CfmsError::Config(format!(
+            "Configuration section 'database' in '{}' must be a table",
+            path.display()
+        )));
+    };
+    let mut standard_table = Table::new();
+    for (k, v) in db_table_like.iter() {
+        standard_table.insert(k, v.clone());
+    }
+    let db_toml_str = standard_table.to_string();
+    toml::from_str::<DatabaseSectionConfig>(&db_toml_str).map_err(|e| {
+        CfmsError::Config(format!(
+            "Invalid [database] configuration in '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
+fn storage_provider_from_doc(doc: &DocumentMut) -> Result<StorageProviderKind> {
+    let Some(provider_item) = doc.get("provider") else {
+        return Ok(StorageProviderKind::Local);
+    };
+    let Some(provider_tbl) = provider_item.as_table_like() else {
+        return Err(CfmsError::Config(
+            "Configuration section 'provider' must be a table".to_string(),
+        ));
+    };
+    let Some(storage_item) = provider_tbl.get("storage") else {
+        return Ok(StorageProviderKind::Local);
+    };
+    let Some(storage_kind) = storage_item.as_str() else {
+        return Err(CfmsError::Config(
+            "Configuration key 'provider.storage' must be a string".to_string(),
+        ));
+    };
+    match storage_kind {
+        "local" => Ok(StorageProviderKind::Local),
+        "s3" => Ok(StorageProviderKind::S3),
+        other => Err(CfmsError::Config(format!(
+            "Unsupported storage provider '{other}' in 'provider.storage' (expected 'local' or 's3')"
+        ))),
+    }
+}
+
+fn default_s3_pool_connections_from_doc(doc: &DocumentMut) -> usize {
+    doc.get("server")
+        .and_then(|v| v.as_table_like())
+        .and_then(|srv| srv.get("admission_control"))
+        .and_then(|v| v.as_table_like())
+        .and_then(|ac| ac.get("max_connections"))
+        .and_then(|v| v.as_integer())
+        .and_then(|n| if n > 0 { usize::try_from(n).ok() } else { None })
+        .unwrap_or(DEFAULT_S3_MAX_POOL_CONNECTIONS)
+}
+
+fn s3_config_optional_from_doc(doc: &DocumentMut) -> Result<Option<S3SectionConfig>> {
+    let Some(s3_item) = doc.get("s3") else {
+        return Ok(None);
+    };
+    let Some(s3_tbl) = s3_item.as_table_like() else {
+        return Err(CfmsError::Config(
+            "Configuration section 's3' must be a table".to_string(),
+        ));
+    };
+
+    let bucket = optional_table_string(s3_tbl, "s3", "bucket")?
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let endpoint_url = match optional_table_string(s3_tbl, "s3", "endpoint_url")? {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            validate_s3_endpoint_url(&trimmed)?;
+            Some(trimmed)
+        }
+        _ => None,
+    };
+
+    let access_key_id = optional_table_string(s3_tbl, "s3", "access_key_id")?
+        .filter(|s| !s.is_empty());
+    let secret_access_key = optional_table_string(s3_tbl, "s3", "secret_access_key")?
+        .filter(|s| !s.is_empty())
+        .map(RedactedSecret::new);
+    let session_token = optional_table_string(s3_tbl, "s3", "session_token")?
+        .filter(|s| !s.is_empty())
+        .map(RedactedSecret::new);
+
+    if access_key_id.is_some() != secret_access_key.is_some() {
+        return Err(CfmsError::Config(
+            "s3.access_key_id and s3.secret_access_key must be configured together".to_string(),
+        ));
+    }
+    if session_token.is_some() && access_key_id.is_none() {
+        return Err(CfmsError::Config(
+            "s3.session_token requires explicit access key credentials".to_string(),
+        ));
+    }
+
+    let region_name = optional_table_string(s3_tbl, "s3", "region_name")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let addressing_style = match optional_table_string(s3_tbl, "s3", "addressing_style")? {
+        None => S3AddressingStyle::Auto,
+        Some(raw) => match raw.as_str() {
+            "auto" => S3AddressingStyle::Auto,
+            "virtual" => S3AddressingStyle::Virtual,
+            "path" => S3AddressingStyle::Path,
+            other => {
+                return Err(CfmsError::Config(format!(
+                    "Unsupported s3.addressing_style '{other}' (expected 'auto', 'virtual', or 'path')"
+                )));
+            }
+        },
+    };
+
+    let max_pool_connections = match s3_tbl.get("max_pool_connections") {
+        Some(item) => {
+            let Some(val) = item.as_integer() else {
+                return Err(CfmsError::Config(
+                    "Configuration key 's3.max_pool_connections' must be a positive integer"
+                        .to_string(),
+                ));
+            };
+            if val < 1 {
+                return Err(CfmsError::Config(
+                    "Configuration key 's3.max_pool_connections' must be >= 1".to_string(),
+                ));
+            }
+            usize::try_from(val).map_err(|_| {
+                CfmsError::Config(
+                    "Configuration key 's3.max_pool_connections' exceeds platform range".to_string(),
+                )
+            })?
+        }
+        None => default_s3_pool_connections_from_doc(doc),
+    };
+
+    Ok(Some(S3SectionConfig {
+        bucket,
+        endpoint_url,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        region_name,
+        addressing_style,
+        max_pool_connections,
+    }))
+}
+
+fn validate_structural_baseline_doc(doc: &DocumentMut, path: &Path) -> Result<()> {
+    if let Some(sec_item) = doc.get("security")
+        && !sec_item.is_table_like()
+    {
+        return Err(CfmsError::Config(
+            "Configuration section 'security' must be a table".to_string(),
+        ));
+    }
+
+    // Verify that the minimal [database] connection table required by cfms-ctl is well-formed.
+    let _ = database_config_from_doc(doc, path)?;
+
+    // Align [provider] / [s3] structural invariants with server deployment rules.
+    match storage_provider_from_doc(doc)? {
+        StorageProviderKind::S3 => {
+            let Some(cfg) = s3_config_optional_from_doc(doc)? else {
+                return Err(CfmsError::Config(
+                    "Configuration is missing required [s3] table when provider.storage = 's3'"
+                        .to_string(),
+                ));
+            };
+            if cfg.bucket.trim().is_empty() {
+                return Err(CfmsError::Config(
+                    "Configuration key 's3.bucket' must not be empty when provider.storage = 's3'"
+                        .to_string(),
+                ));
+            }
+        }
+        StorageProviderKind::Local => {
+            let _ = s3_config_optional_from_doc(doc)?;
+        }
+    }
+    Ok(())
+}
+
+impl ConfigDocument {
 
     /// Extract normalized `[extensions.oidc_sso].issuer` if configured (trailing `/` stripped).
     #[must_use]
@@ -1664,7 +1720,44 @@ experimental = true
         assert_eq!(summary.database.port, 5432);
         assert!(summary.has_pepper);
         assert!(summary.has_secret_key);
-        assert!(summary.database.extra.contains_key("future_pool_strategy"));
+    }
+
+    #[test]
+    fn test_database_password_is_redacted_in_debug_and_summary_json() {
+        let temp = tempfile::NamedTempFile::new().expect("temp file");
+        let content = r#"
+[database]
+type = "postgresql"
+host = "db.internal"
+port = 5432
+username = "cfms"
+password = "super-secret-db-password"
+name = "cfms_prod"
+"#;
+        std::fs::write(temp.path(), content).expect("write config");
+        let doc = ConfigDocument::load(temp.path()).expect("load config");
+        let db_cfg = doc.database_config().expect("db config");
+        assert_eq!(db_cfg.password.as_str(), "super-secret-db-password");
+        let dbg = format!("{db_cfg:?}");
+        assert!(!dbg.contains("super-secret-db-password"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let summary = doc.summary().expect("summary");
+        assert!(summary.database.has_password);
+        let json = serde_json::to_string(&summary).expect("serialize summary");
+        assert!(!json.contains("super-secret-db-password"));
+        assert!(json.contains("\"has_password\":true"));
+    }
+
+    #[test]
+    fn test_inline_database_table_parses_cleanly() {
+        let temp = tempfile::NamedTempFile::new().expect("temp file");
+        let content = r#"database = { type = "sqlite", file = "custom.db" }"#;
+        std::fs::write(temp.path(), content).expect("write config");
+        let doc = ConfigDocument::load(temp.path()).expect("load config");
+        let db_cfg = doc.database_config().expect("inline db config");
+        assert_eq!(db_cfg.kind, DatabaseKind::Sqlite);
+        assert_eq!(db_cfg.file, "custom.db");
     }
 
     #[test]
@@ -2043,7 +2136,7 @@ enabled = []
         );
 
         // Verify all 5 conflict kinds were recorded non-destructively (ours wins)
-        let by_path: BTreeMap<&str, ConfigMergeConflictKind> = plan
+        let by_path: std::collections::BTreeMap<&str, ConfigMergeConflictKind> = plan
             .conflicts
             .iter()
             .map(|c| (c.path.as_str(), c.kind))

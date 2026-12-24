@@ -10,12 +10,6 @@ pub mod models;
 pub mod online;
 pub mod repository;
 
-pub use models::{
-    DeploymentCheckReport, DeploymentMutationReport, DeploymentPruneReport, DeploymentSettings,
-    DeploymentStatusReport, DeploymentTransaction, DeploymentVerifyReport, ReleaseManifest,
-    ReleaseManifestSummary, StoredReleaseSummary, TransactionOperation, TransactionPhase,
-};
-
 use crate::cli::deployment::DeploymentCommand;
 use crate::core::Result;
 use crate::ops::AppContext;

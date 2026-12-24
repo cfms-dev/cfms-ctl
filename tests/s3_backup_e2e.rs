@@ -40,8 +40,6 @@ struct MockS3Stats {
     head_bucket_calls: usize,
     head_object_calls: usize,
     get_object_calls: usize,
-    put_object_calls: usize,
-    copy_object_calls: usize,
     create_multipart_calls: usize,
     upload_part_calls: usize,
     complete_multipart_calls: usize,
@@ -50,7 +48,6 @@ struct MockS3Stats {
     delete_object_calls: usize,
     saw_if_none_match_on_put: usize,
     saw_if_none_match_on_complete: usize,
-    saw_if_none_match_on_copy: usize,
 }
 
 #[derive(Debug, Default)]
@@ -430,9 +427,7 @@ async fn handle_s3_request(
             }
 
             if let Some(copy_src_hdr) = headers.get("x-amz-copy-source") {
-                st.stats.copy_object_calls += 1;
                 if has_if_none_match {
-                    st.stats.saw_if_none_match_on_copy += 1;
                     if st.simulate_if_none_match_501 {
                         return Ok(s3_xml_error(
                             StatusCode::NOT_IMPLEMENTED,
@@ -477,7 +472,6 @@ async fn handle_s3_request(
                     .unwrap());
             }
 
-            st.stats.put_object_calls += 1;
             if st.race_insert_before_put_key.as_deref() == Some(key.as_str()) {
                 st.buckets
                     .get_mut(bucket)

@@ -213,12 +213,6 @@ impl StagedArchiveWriter {
         })
     }
 
-    /// Return how many entries have been written so far.
-    #[must_use]
-    pub const fn record_count(&self) -> u64 {
-        self.record_count
-    }
-
     /// Encode one `audit_entries` row as compact canonical JSON followed by `\n`.
     pub fn write_entry(&mut self, entry: &AuditEntryRow) -> Result<()> {
         if !entry.logged_time.is_finite() {

@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
+use crate::core::time::{
+    format_rfc3339_utc_auto_si, format_unix_utc as format_unix_utc_core,
+    looks_like_naive_iso8601, parse_rfc3339,
+};
 use serde::Serialize;
 use uuid::Uuid;
 use crate::cli::audit::AuditFilterArgs;
@@ -18,17 +21,6 @@ pub enum CutoffMode {
     AllTime,
 }
 
-impl CutoffMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ExplicitBefore => "explicit_before",
-            Self::RetentionPolicy => "retention_policy",
-            Self::AllTime => "all_time",
-        }
-    }
-}
-
 /// Validated, deduplicated filter parameters ready for database username resolution and SQL binding.
 #[derive(Debug, Clone)]
 pub struct ResolvedAuditFilter {
@@ -37,7 +29,6 @@ pub struct ResolvedAuditFilter {
     pub after_unix: Option<f64>,
     pub after_utc: Option<String>,
     pub cutoff_mode: CutoffMode,
-    pub retention_days_applied: Option<u64>,
     pub actions: Vec<String>,
     pub exclude_actions: Vec<String>,
     pub usernames: Vec<String>,
@@ -61,11 +52,11 @@ impl ResolvedAuditFilter {
             .map(|raw| parse_iso8601_timestamp(raw, "--after"))
             .transpose()?;
 
-        let (before_unix, before_utc, cutoff_mode, retention_days_applied) = if all_history {
-            (None, None, CutoffMode::AllTime, None)
+        let (before_unix, before_utc, cutoff_mode) = if all_history {
+            (None, None, CutoffMode::AllTime)
         } else if let Some(raw) = &args.before {
             let (ts, utc) = parse_iso8601_timestamp(raw, "--before")?;
-            (Some(ts), Some(utc), CutoffMode::ExplicitBefore, None)
+            (Some(ts), Some(utc), CutoffMode::ExplicitBefore)
         } else {
             let p = policy.ok_or_else(|| {
                 CfmsError::Config(
@@ -75,12 +66,7 @@ impl ResolvedAuditFilter {
             })?;
             let cutoff = p.cutoff_unix_seconds(now_unix);
             let utc = format_unix_utc(cutoff);
-            (
-                Some(cutoff),
-                Some(utc),
-                CutoffMode::RetentionPolicy,
-                Some(p.retention_days),
-            )
+            (Some(cutoff), Some(utc), CutoffMode::RetentionPolicy)
         };
 
         if let (Some((after_ts, _)), Some(before_ts)) = (&after, before_unix)
@@ -105,7 +91,6 @@ impl ResolvedAuditFilter {
             after_unix: after.as_ref().map(|(ts, _)| *ts),
             after_utc: after.map(|(_, utc)| utc),
             cutoff_mode,
-            retention_days_applied,
             actions,
             exclude_actions,
             usernames,
@@ -155,14 +140,14 @@ pub fn parse_iso8601_timestamp(raw: &str, flag_name: &str) -> Result<(f64, Strin
         )));
     }
 
-    let dt = if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+    let dt = if let Ok(parsed) = parse_rfc3339(trimmed) {
         parsed
     } else if let Some(normalized) = normalize_iso8601_with_offset(trimmed)
-        && let Ok(parsed) = DateTime::parse_from_rfc3339(&normalized)
+        && let Ok(parsed) = parse_rfc3339(&normalized)
     {
         parsed
     } else {
-        if looks_like_naive_datetime(trimmed) {
+        if looks_like_naive_iso8601(trimmed) {
             return Err(CfmsError::InvalidArgument(format!(
                 "Invalid `{flag_name}` timestamp '{raw}': timezone offset is required (use 'Z' or '±HH:MM', e.g. '2026-01-01T00:00:00Z')"
             )));
@@ -172,8 +157,8 @@ pub fn parse_iso8601_timestamp(raw: &str, flag_name: &str) -> Result<(f64, Strin
         )));
     };
 
-    let secs = dt.timestamp() as f64;
-    let subsec = f64::from(dt.timestamp_subsec_nanos()) / 1_000_000_000.0;
+    let secs = dt.unix_timestamp() as f64;
+    let subsec = f64::from(dt.nanosecond()) / 1_000_000_000.0;
     let unix = secs + subsec;
     if !unix.is_finite() {
         return Err(CfmsError::InvalidArgument(format!(
@@ -181,31 +166,14 @@ pub fn parse_iso8601_timestamp(raw: &str, flag_name: &str) -> Result<(f64, Strin
         )));
     }
 
-    let utc = dt
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    let utc = format_rfc3339_utc_auto_si(dt);
     Ok((unix, utc))
 }
 
 /// Format a finite Unix timestamp (seconds) as a compact UTC RFC 3339 string.
 #[must_use]
 pub fn format_unix_utc(unix_seconds: f64) -> String {
-    if !unix_seconds.is_finite() {
-        return unix_seconds.to_string();
-    }
-    let whole_secs = unix_seconds.floor();
-    let frac_nanos = ((unix_seconds - whole_secs) * 1_000_000_000.0).round();
-    let (secs_i64, nanos_u32) = if frac_nanos >= 1_000_000_000.0 {
-        ((whole_secs as i64).saturating_add(1), 0)
-    } else if frac_nanos <= 0.0 {
-        (whole_secs as i64, 0)
-    } else {
-        (whole_secs as i64, frac_nanos as u32)
-    };
-
-    DateTime::<Utc>::from_timestamp(secs_i64, nanos_u32)
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-        .unwrap_or_else(|| format!("{unix_seconds}"))
+    format_unix_utc_core(unix_seconds)
 }
 
 fn normalize_iso8601_with_offset(input: &str) -> Option<String> {
@@ -271,14 +239,8 @@ fn normalize_iso8601_with_offset(input: &str) -> Option<String> {
     Some(format!("{}T{}{}{}", &input[0..10], &input[11..19], frac, normalized_tz))
 }
 
-fn looks_like_naive_datetime(input: &str) -> bool {
-    NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
-        || NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M:%S%.f").is_ok()
-        || NaiveDate::parse_from_str(input, "%Y-%m-%d").is_ok()
-}
-
 fn dedup_non_empty(flag_name: &str, values: &[String]) -> Result<Vec<String>> {
-    let mut seen = HashSet::with_capacity(values.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(values.len());
     let mut out = Vec::with_capacity(values.len());
     for v in values {
         if v.is_empty() {
@@ -286,7 +248,7 @@ fn dedup_non_empty(flag_name: &str, values: &[String]) -> Result<Vec<String>> {
                 "`{flag_name}` value cannot be empty"
             )));
         }
-        if seen.insert(v.clone()) {
+        if seen.insert(v.as_str()) {
             out.push(v.clone());
         }
     }

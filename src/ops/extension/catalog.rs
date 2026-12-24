@@ -19,7 +19,6 @@ pub const RESERVED_EXTENSION_IDS: &[&str] = &["core"];
 pub const RETIRED_EXTENSION_IDS: &[&str] = &["scheduling"];
 pub const MANIFEST_FILENAME: &str = "manifest.toml";
 pub const ENTRYPOINT_FILENAME: &str = "_extension.py";
-pub const RELEASE_MANIFEST_FILENAME: &str = "release-manifest.json";
 pub const MAX_EXTENSION_IDENTIFIER_LEN: usize = 255;
 pub const MAX_EXTENSION_SCAN_ENTRIES: usize = 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -134,7 +133,6 @@ pub enum UninstallTarget<'a> {
 #[derive(Debug, Clone)]
 pub struct ExtensionCatalog {
     pub extensions_root: PathBuf,
-    pub root_exists: bool,
     pub root_entry_count: usize,
     pub root_entry_names_lower: BTreeMap<String, PathBuf>,
     pub extensions: BTreeMap<String, InstalledExtension>,
@@ -291,7 +289,6 @@ pub(crate) fn declared_option_namespaces(raw: &RawExtensionManifest) -> Vec<Stri
 /// Validated view of `[extensions].enabled` in `config.toml`.
 #[derive(Debug, Clone)]
 pub struct EnabledConfigState {
-    pub has_section_or_key: bool,
     pub entries: Vec<String>,
 }
 
@@ -336,7 +333,6 @@ pub fn read_enabled_config(
 ) -> Result<EnabledConfigState> {
     let Some(entries) = doc.extensions_enabled_raw()? else {
         return Ok(EnabledConfigState {
-            has_section_or_key: false,
             entries: Vec::new(),
         });
     };
@@ -361,10 +357,7 @@ pub fn read_enabled_config(
         }
     }
 
-    Ok(EnabledConfigState {
-        has_section_or_key: true,
-        entries,
-    })
+    Ok(EnabledConfigState { entries })
 }
 
 /// Discover and validate installed extensions under `extensions_root` without executing Python.
@@ -375,7 +368,6 @@ pub fn read_enabled_config(
 pub fn discover_catalog(extensions_root: &Path) -> Result<ExtensionCatalog> {
     let mut catalog = ExtensionCatalog {
         extensions_root: extensions_root.to_path_buf(),
-        root_exists: false,
         root_entry_count: 0,
         root_entry_names_lower: BTreeMap::new(),
         extensions: BTreeMap::new(),
@@ -401,7 +393,6 @@ pub fn discover_catalog(extensions_root: &Path) -> Result<ExtensionCatalog> {
             extensions_root.display()
         )));
     }
-    catalog.root_exists = true;
 
     let mut entries = Vec::new();
     for (idx, entry_res) in std::fs::read_dir(extensions_root)?.enumerate() {
@@ -584,7 +575,8 @@ pub(crate) fn parse_extension_manifest_str(
             manifest_path.display()
         ))
     })?;
-    let parsed: RawExtensionManifest = toml::from_str(raw_str).map_err(|e| {
+    let has_dependencies_key = raw_table.contains_key("dependencies");
+    let parsed: RawExtensionManifest = raw_table.try_into().map_err(|e| {
         CfmsError::Extension(format!(
             "Invalid manifest schema in '{}': {e}",
             manifest_path.display()
@@ -607,7 +599,7 @@ pub(crate) fn parse_extension_manifest_str(
         }
     };
 
-    if manifest_version == 2 && raw_table.contains_key("dependencies") {
+    if manifest_version == 2 && has_dependencies_key {
         return Err(CfmsError::Extension(format!(
             "Manifest '{}' uses manifest_version = 2 and must not declare [dependencies]",
             manifest_path.display()

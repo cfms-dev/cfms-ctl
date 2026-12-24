@@ -41,7 +41,6 @@ Key modules under `src/`:
 
 3. **Security & Audit Hygiene**
    - Run `cargo audit` after any `Cargo.toml` or `Cargo.lock` change to confirm there are no known security advisories or unmaintained transitive dependencies.
-   - Note on `sqlx`: `Cargo.toml` currently pins `sqlx` to the upstream `transact-rs/sqlx` `release/0.9.1` branch so `sqlx-sqlite` allows `libsqlite3-sys 0.39.1` (fixing `RUSTSEC-2026-0459` / `CVE-2026-119375`) and `sqlx-mysql` avoids pulling in `rsa 0.9` (`RUSTSEC-2023-0071`). Once `sqlx >= 0.9.1` is published to crates.io, migrate back to the crates.io release via `cargo add` / `cargo upgrade`.
 
 ## Verification Commands
 

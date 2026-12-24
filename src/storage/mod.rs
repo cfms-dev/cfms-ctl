@@ -58,15 +58,6 @@ impl RollbackTracker {
         guard.active_multiparts.remove(key);
     }
 
-    pub(crate) fn clone_paths_handle(&self) -> RollbackHandle<'_> {
-        RollbackHandle(self)
-    }
-
-    pub(crate) async fn snapshot_written_blocking_order(&self) -> Vec<String> {
-        let guard = self.state.lock().await;
-        guard.written_paths.clone()
-    }
-
     pub async fn snapshot_for_rollback(&self) -> (Vec<String>, Vec<(String, String)>) {
         let guard = self.state.lock().await;
         let mut seen = HashSet::new();
@@ -85,19 +76,9 @@ impl RollbackTracker {
     }
 }
 
-pub(crate) struct RollbackHandle<'a>(&'a RollbackTracker);
-
-impl RollbackHandle<'_> {
-    pub(crate) async fn record_written(self, path: String) {
-        self.0.record_written(path).await;
-    }
-}
-
 /// Summary returned when rolling back storage side effects after an aborted import.
 #[derive(Debug, Default, Clone)]
 pub struct RollbackOutcome {
-    pub deleted_objects: usize,
-    pub aborted_multiparts: usize,
     pub errors: Vec<String>,
 }
 

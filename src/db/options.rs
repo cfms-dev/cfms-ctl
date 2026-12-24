@@ -413,7 +413,7 @@ pub async fn write_options_batch(
 
     match pool {
         DbPool::Sqlite(sqlite_pool) => {
-            let mut tx = sqlite_pool.begin().await?;
+            let mut tx = sqlite_pool.begin_with("BEGIN IMMEDIATE").await?;
             let result = execute_write_tx_sqlite(&mut tx, namespace, &updates, "maintenance_cli").await?;
             tx.commit().await?;
             Ok(result)

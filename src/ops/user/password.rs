@@ -175,13 +175,17 @@ impl PasswordPolicyConfig {
 
     /// Validate a candidate password strictly against length and rule policy.
     pub fn validate(&self, candidate: &str) -> Result<()> {
+        let compiled = self.ensure_consistent()?;
+        self.validate_with_compiled(candidate, &compiled)
+    }
+
+    fn validate_with_compiled(&self, candidate: &str, compiled: &[(String, Regex)]) -> Result<()> {
         if candidate.is_empty() {
             return Err(CfmsError::InvalidArgument(
                 "Password must not be empty".to_string(),
             ));
         }
 
-        let compiled = self.ensure_consistent()?;
         let char_len = candidate.chars().count();
         if char_len < self.passwd_min_length || char_len > self.passwd_max_length {
             return Err(CfmsError::InvalidArgument(format!(
@@ -197,7 +201,7 @@ impl PasswordPolicyConfig {
         let required = self.passwd_min_passed_count.min(compiled.len());
         let mut passed = 0usize;
         let mut unpassed = Vec::new();
-        for (pattern, re) in &compiled {
+        for (pattern, re) in compiled {
             if re.is_match(candidate) {
                 passed += 1;
             } else {
@@ -257,30 +261,12 @@ impl PasswordPolicyConfig {
             }
             buf.shuffle(&mut rng);
 
-            let candidate_str = String::from_utf8(buf.to_vec()).map_err(|e| {
+            let candidate_str = String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
                 CfmsError::Config(format!("Internal UTF-8 error generating password: {e}"))
             })?;
             let candidate = Zeroizing::new(candidate_str);
 
-            if self.validate(&candidate).is_err() {
-                continue;
-            }
-            // If all standard buckets fit in `target_len`, require hitting every standard rule too.
-            let std_hits_all = required_pools.iter().take(max_standard_hits).all(|pool| {
-                candidate
-                    .as_bytes()
-                    .iter()
-                    .any(|b| pool.contains(b))
-            });
-            let custom_sufficient = compiled.is_empty()
-                || self.passwd_min_passed_count == 0
-                || compiled
-                    .iter()
-                    .filter(|(_, re)| re.is_match(&candidate))
-                    .count()
-                    >= self.passwd_min_passed_count.min(compiled.len());
-
-            if std_hits_all && custom_sufficient {
+            if self.validate_with_compiled(&candidate, &compiled).is_ok() {
                 return Ok(candidate);
             }
         }
@@ -289,31 +275,6 @@ impl PasswordPolicyConfig {
             "Unable to automatically generate a password matching custom security.password.passwd_rules; pass --password-stdin or --prompt-password instead"
                 .to_string(),
         ))
-    }
-}
-
-/// Resolved password material ready to be hashed.
-pub enum ResolvedPassword {
-    /// Randomly generated during execution (exposed in `PasswordResetReport`).
-    Generated(Zeroizing<String>),
-    /// Caller-supplied via `--password`, `--password-stdin`, or `--prompt-password`.
-    Explicit(Zeroizing<String>),
-}
-
-impl ResolvedPassword {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Generated(s) | Self::Explicit(s) => s,
-        }
-    }
-
-    #[must_use]
-    pub fn generated_plain(&self) -> Option<String> {
-        match self {
-            Self::Generated(s) => Some(s.to_string()),
-            Self::Explicit(_) => None,
-        }
     }
 }
 

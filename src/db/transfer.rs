@@ -13,9 +13,7 @@ use uuid::Uuid;
 
 use crate::core::error::{CfmsError, Result};
 use crate::db::backend::{DatabaseKind, DbPool};
-use crate::db::schema::ddl::{
-    ColumnDef, ColumnType, builtin_schema_ir, execute_ddl_statements,
-};
+use crate::db::schema::ddl::{ColumnType, builtin_schema_ir, execute_ddl_statements};
 use crate::db::schema::graph::infer_transfer_metadata;
 use crate::db::schema::ir::{CanonicalType, ColumnIr, SchemaIr, TableIr, TableOwnership};
 use crate::db::schema::registry::LATEST_SCHEMA_REVISION;
@@ -92,15 +90,6 @@ pub(crate) struct TransferColumn {
 }
 
 impl TransferColumn {
-    #[allow(dead_code)]
-    pub(crate) fn from_def(col: &ColumnDef) -> Self {
-        Self {
-            name: col.name.to_string(),
-            col_type: col.col_type,
-            is_generated: col.generated_expr.is_some(),
-        }
-    }
-
     pub(crate) fn from_ir(col: &ColumnIr) -> Self {
         Self {
             name: col.name.clone(),
@@ -177,14 +166,6 @@ pub(crate) fn active_schema_subset(base: &SchemaIr, active_extensions: &[String]
         }
     }
     sub
-}
-
-/// Inspect and validate source & target readiness before mutating anything on the target database.
-pub async fn inspect_migration_readiness(
-    source: &DbPool,
-    target: &DbPool,
-) -> Result<MigrationPlan> {
-    inspect_migration_readiness_with_ir(source, target, None).await
 }
 
 /// Inspect and validate source & target readiness against an explicit or built-in [`SchemaIr`].
@@ -400,44 +381,28 @@ async fn cleanup_target_schema(target: &DbPool) -> Result<()> {
 
 pub(crate) async fn validate_oidc_table(source: &DbPool) -> Result<()> {
     let sql = "SELECT id, issuer, subject, identity_digest FROM user_oidc_credentials";
-    const VALIDATE_COLS: &[ColumnDef] = &[
-        ColumnDef {
-            name: "id",
+    let validate_cols = vec![
+        TransferColumn {
+            name: "id".to_string(),
             col_type: ColumnType::Varchar(32),
-            nullable: false,
-            default: crate::db::schema::ddl::DefaultClause::None,
-            generated_expr: None,
-            comment: None,
+            is_generated: false,
         },
-        ColumnDef {
-            name: "issuer",
+        TransferColumn {
+            name: "issuer".to_string(),
             col_type: ColumnType::Varchar(512),
-            nullable: false,
-            default: crate::db::schema::ddl::DefaultClause::None,
-            generated_expr: None,
-            comment: None,
+            is_generated: false,
         },
-        ColumnDef {
-            name: "subject",
+        TransferColumn {
+            name: "subject".to_string(),
             col_type: ColumnType::Varchar(255),
-            nullable: false,
-            default: crate::db::schema::ddl::DefaultClause::None,
-            generated_expr: None,
-            comment: None,
+            is_generated: false,
         },
-        ColumnDef {
-            name: "identity_digest",
+        TransferColumn {
+            name: "identity_digest".to_string(),
             col_type: ColumnType::FixedBinary32,
-            nullable: false,
-            default: crate::db::schema::ddl::DefaultClause::None,
-            generated_expr: None,
-            comment: None,
+            is_generated: false,
         },
     ];
-    let validate_cols: Vec<TransferColumn> = VALIDATE_COLS
-        .iter()
-        .map(TransferColumn::from_def)
-        .collect();
     let mut rows = stream_query(source, sql, &validate_cols).await?;
     while let Some(res) = rows.next().await {
         let row = res?;
@@ -651,7 +616,7 @@ async fn copy_node_tables(
     let node_deferred_indices: Vec<usize> = node_cols
         .iter()
         .enumerate()
-        .filter(|(_, c)| node_deferred.iter().any(|d| d == &c.name) || c.name == "access_rule_set_id")
+        .filter(|(_, c)| node_deferred.iter().any(|d| d == &c.name))
         .map(|(i, _)| i + 1)
         .collect();
     let node_id_idx = node_cols
@@ -668,7 +633,7 @@ async fn copy_node_tables(
     let doc_deferred_indices: Vec<usize> = doc_cols
         .iter()
         .enumerate()
-        .filter(|(_, c)| doc_deferred.iter().any(|d| d == &c.name) || c.name == "current_revision_id")
+        .filter(|(_, c)| doc_deferred.iter().any(|d| d == &c.name))
         .map(|(i, _)| i)
         .collect();
 
@@ -726,7 +691,8 @@ async fn copy_node_tables(
             }
         };
         pending_ids.push(node_id);
-        pending_nodes.push(full_row[1..].to_vec());
+        full_row.remove(0);
+        pending_nodes.push(full_row);
     }
 
     if !pending_nodes.is_empty() {
@@ -872,12 +838,18 @@ pub(crate) async fn sync_target_sequences(target: &DbPool, serial_cols: &[(Strin
         return Ok(());
     };
     for (table, col) in serial_cols {
+        let q_table = quote_ident(DatabaseKind::Postgresql, table);
+        let q_col = quote_ident(DatabaseKind::Postgresql, col);
         let sql = format!(
-            "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), \
-             COALESCE((SELECT MAX({col}) FROM {table}), 1), \
-             EXISTS(SELECT 1 FROM {table}))"
+            "SELECT setval(pg_get_serial_sequence($1, $2), \
+             COALESCE((SELECT MAX({q_col}) FROM {q_table}), 1), \
+             EXISTS(SELECT 1 FROM {q_table}))"
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pg).await?;
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&q_table)
+            .bind(col)
+            .execute(pg)
+            .await?;
     }
     Ok(())
 }
@@ -990,19 +962,25 @@ pub(crate) fn write_canonical_json(val: &serde_json::Value, out: &mut String) ->
                 let _ = write!(out, "{i}");
             } else if let Some(u) = num.as_u64() {
                 let _ = write!(out, "{u}");
-            } else if let Some(f) = num.as_f64() {
-                if !f.is_finite() {
-                    return Err(CfmsError::Database(
-                        "Non-finite float inside JSON column".to_string(),
-                    ));
-                }
-                let norm = if f == 0.0 { 0.0_f64 } else { f };
-                let s = serde_json::to_string(&norm).map_err(|e| {
-                    CfmsError::Database(format!("Failed to format JSON float: {e}"))
-                })?;
-                out.push_str(&s);
             } else {
-                out.push_str(&num.to_string());
+                let raw = num.to_string();
+                let is_big_int = !raw.contains(['.', 'e', 'E']);
+                if is_big_int {
+                    out.push_str(&raw);
+                } else if let Some(f) = num.as_f64() {
+                    if !f.is_finite() {
+                        return Err(CfmsError::Database(
+                            "Non-finite float inside JSON column".to_string(),
+                        ));
+                    }
+                    let norm = if f == 0.0 { 0.0_f64 } else { f };
+                    let s = serde_json::to_string(&norm).map_err(|e| {
+                        CfmsError::Database(format!("Failed to format JSON float: {e}"))
+                    })?;
+                    out.push_str(&s);
+                } else {
+                    out.push_str(&raw);
+                }
             }
         }
         serde_json::Value::String(s) => {

@@ -7,7 +7,6 @@ pub mod policy;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
 use crate::cli::audit::{
@@ -616,6 +615,7 @@ pub async fn purge_audit(ctx: &AppContext, args: &AuditPurgeArgs) -> Result<Audi
         del_pb.inc(id_batch.len() as u64);
     }
     del_pb.finish_and_clear();
+    pool.close().await;
 
     if deleted_entries != write_stats.record_count {
         return Err(CfmsError::Database(format!(
@@ -706,7 +706,7 @@ fn confirm_purge(
         inspect.matched_entries,
         archive_path.display()
     );
-    confirm_or_abort(&prompt, yes)
+    confirm_or_abort(&prompt, yes, ui.format())
 }
 
 fn export_progress_bar(format: OutputFormat, len: Option<u64>) -> ProgressBar {
@@ -733,9 +733,7 @@ fn export_progress_bar(format: OutputFormat, len: Option<u64>) -> ProgressBar {
 }
 
 fn now_unix_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+    crate::core::time::now_unix_seconds()
 }
 
 #[cfg(test)]
@@ -879,7 +877,6 @@ mod tests {
         let env = AuditTestEnv::new().await;
         let alice = env.insert_user("alice").await;
         let bob = env.insert_user("bob").await;
-        let ghost_uid = Uuid::new_v4();
         let now = now_unix_seconds();
         let old_ts = now - 400.0 * 86_400.0;
         let recent_ts = now - 5.0 * 86_400.0;
@@ -918,7 +915,7 @@ mod tests {
             old_ts + 10.0,
         )
         .await;
-        // Deleted user (user_id preserved as NULL by FK or orphan UUID manually present).
+        // Deleted user (user_id preserved as NULL by FK).
         env.insert_entry(
             "id_recent",
             "core.auth.login",
@@ -930,8 +927,6 @@ mod tests {
             recent_ts,
         )
         .await;
-        // Note: SQLite schema enforces FK user_id -> users.id ON DELETE SET NULL, so insert with FK off only if testing orphan; instead test deleted user via `user_id` of an existing-then-deleted or keep active alice `--user-id`.
-        let _ = ghost_uid;
 
         let ctx = env.ctx(OutputFormat::Json, false);
 

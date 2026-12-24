@@ -10,7 +10,7 @@ use aes_gcm::{
     aead::{AeadInOut, KeyInit, Tag, inout::InOutBuf},
 };
 use base64::{Engine as _, engine::general_purpose};
-use chrono::DateTime;
+use crate::core::time::parse_rfc3339;
 use hkdf::Hkdf;
 use rand::Rng;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -337,6 +337,7 @@ pub fn encode_backup_key_base31(key: &[u8; 32]) -> Zeroizing<String> {
 }
 
 /// Encode a 32-byte key as unpadded URL-safe Base64.
+#[cfg(test)]
 #[must_use]
 pub fn encode_backup_key_base64url(key: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(general_purpose::URL_SAFE_NO_PAD.encode(key))
@@ -870,7 +871,7 @@ fn validate_envelope_semantics(
             SUPPORTED_STORAGE_PROVIDERS.join(", ")
         )));
     }
-    if crit_set.contains("created_at") && DateTime::parse_from_rfc3339(&header.created_at).is_err() {
+    if crit_set.contains("created_at") && parse_rfc3339(&header.created_at).is_err() {
         return Err(CfmsError::Backup(format!(
             "Invalid CRITICAL envelope header field 'created_at' timestamp '{}'",
             header.created_at

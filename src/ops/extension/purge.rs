@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use regex::Regex;
 use ruff_python_ast::{self as ast, Expr, Stmt};
@@ -255,9 +255,7 @@ pub fn detect_ext_purge_data_hook(
         }
     };
 
-    let has_hook = contains_ext_purge_data(&parsed.syntax().body);
-    let _ = data_module;
-    Ok(has_hook)
+    Ok(contains_ext_purge_data(&parsed.syntax().body))
 }
 
 fn contains_ext_purge_data(stmts: &[Stmt]) -> bool {
@@ -752,6 +750,14 @@ fn resolve_dotted_python_module(server_root: &Path, module_name: &str) -> Option
 }
 
 fn collect_py_files_shallow_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_py_files_bounded(dir, 0, out);
+}
+
+fn collect_py_files_bounded(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    const MAX_SCAN_DEPTH: usize = 16;
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -762,9 +768,15 @@ fn collect_py_files_shallow_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         {
             continue;
         }
-        if path.is_dir() {
-            collect_py_files_shallow_recursive(&path, out);
-        } else if path.extension().is_some_and(|e| e == "py") {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::core::is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_py_files_bounded(&path, depth + 1, out);
+        } else if meta.is_file() && path.extension().is_some_and(|e| e == "py") {
             out.push(path);
         }
     }
@@ -879,9 +891,7 @@ fn eval_literal_string(expr: &Expr) -> Option<String> {
 }
 
 fn now_unix_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+    crate::core::time::now_unix_seconds()
 }
 
 #[derive(Debug, Deserialize)]

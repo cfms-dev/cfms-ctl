@@ -2,9 +2,9 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
@@ -27,11 +27,6 @@ impl LocalFsStorage {
     #[must_use]
     pub const fn new(root: PathBuf) -> Self {
         Self { root }
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     pub(crate) fn resolve_checked(&self, relative_path: &str) -> Result<PathBuf> {
@@ -254,13 +249,13 @@ impl StorageBackend for LocalFsStorage {
 
             let (tx, rx) = mpsc::channel::<Result<Bytes>>(4);
             tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0u8; LOCAL_READ_CHUNK_BYTES];
                 loop {
+                    let mut buf = BytesMut::zeroed(LOCAL_READ_CHUNK_BYTES);
                     match file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let chunk = Bytes::copy_from_slice(&buf[..n]);
-                            if tx.blocking_send(Ok(chunk)).is_err() {
+                            buf.truncate(n);
+                            if tx.blocking_send(Ok(buf.freeze())).is_err() {
                                 break;
                             }
                         }
@@ -349,7 +344,6 @@ impl StorageBackend for LocalFsStorage {
         let storage = self.clone();
         let src = src_relative_path.to_string();
         let dst = dst_relative_path.to_string();
-        let tracker_clone = tracker.clone_paths_handle();
         Box::pin(async move {
             let src_path = storage.resolve_checked(&src)?;
             let dst_path = storage.resolve_checked(&dst)?;
@@ -398,30 +392,26 @@ impl StorageBackend for LocalFsStorage {
             .await
             .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
 
-            tracker_clone.record_written(dst).await;
+            tracker.record_written(dst).await;
             Ok(copied)
         })
     }
 
     fn rollback_written<'a>(&'a self, tracker: &'a RollbackTracker) -> BoxFuture<'a, RollbackOutcome> {
         let storage = self.clone();
-        let written = tracker.snapshot_written_blocking_order();
         Box::pin(async move {
-            let paths = written.await;
+            let (paths, _) = tracker.snapshot_for_rollback().await;
             tokio::task::spawn_blocking(move || {
                 let mut outcome = RollbackOutcome::default();
-                for path in paths.iter().rev() {
-                    match storage.remove_file_sync(path) {
-                        Ok(()) => outcome.deleted_objects += 1,
-                        Err(e) => outcome.errors.push(format!("{path}: {e}")),
+                for path in &paths {
+                    if let Err(e) = storage.remove_file_sync(path) {
+                        outcome.errors.push(format!("{path}: {e}"));
                     }
                 }
                 outcome
             })
             .await
             .unwrap_or_else(|e| RollbackOutcome {
-                deleted_objects: 0,
-                aborted_multiparts: 0,
                 errors: vec![format!("Local rollback worker panicked: {e}")],
             })
         })

@@ -19,7 +19,7 @@ use crate::db::schema::{
     HybridUpgradeOutcome, LATEST_SCHEMA_REVISION, RenameConfig, RiskAuditReport,
     SchemaDiffPlan, SchemaDriftReport, SchemaInspector, SchemaIr, SchemaOp, SqlRenderOptions,
     StampOutcome, UpgradeStrategy, audit_diff_plan, builtin_schema_ir, diff_schemas,
-    execute_hybrid_upgrade, extract_code_schema_ir, introspect_live_schema_ir,
+    execute_hybrid_upgrade_with_plan, extract_code_schema_ir, introspect_live_schema_ir,
     load_schema_ir_file, plan_hybrid_upgrade, render_alembic_migration_script,
     render_native_ddl_sql, run_alembic_upgrade_head, run_live_preflight_checks,
     stamp_database_revision,
@@ -571,12 +571,7 @@ async fn handle_status(ctx: &AppContext) -> Result<()> {
     let paths = ctx.resolve_paths()?;
     let doc = ctx.load_config(&paths)?;
     let db_cfg = doc.database_config()?;
-    let endpoint = match db_cfg.kind {
-        DatabaseKind::Sqlite => paths.resolve_sqlite_path(&db_cfg.file).display().to_string(),
-        DatabaseKind::Mysql | DatabaseKind::Postgresql => {
-            format!("{}:{}/{}", db_cfg.host, db_cfg.port, db_cfg.name)
-        }
-    };
+    let endpoint = db_cfg.display_endpoint(&paths);
 
     let expected_revision = extract_code_schema_ir(
         &paths,
@@ -591,10 +586,11 @@ async fn handle_status(ctx: &AppContext) -> Result<()> {
     .and_then(|ir| ir.schema_revision)
     .unwrap_or_else(|| LATEST_SCHEMA_REVISION.to_string());
 
-    let pool = ctx.connect_db(&paths).await?;
+    let pool = DbPool::connect(&db_cfg, &paths).await?;
     pool.ping().await?;
     let tables = pool.list_tables().await?;
     let current_revision = pool.current_revision().await?;
+    pool.close().await;
 
     let report = DatabaseStatusReport {
         dialect: pool.kind(),
@@ -617,9 +613,12 @@ async fn handle_check(ctx: &AppContext, args: DatabaseCheckArgs) -> Result<()> {
 
     let pool = ctx.connect_db(&paths).await?;
     let report = SchemaInspector::inspect_against_ir(&pool, &target_ir).await?;
-    ctx.ui.render(&report);
+    pool.close().await;
 
     if !report.healthy {
+        if ctx.ui.format() == OutputFormat::Human {
+            report.render_human(&ctx.ui);
+        }
         return Err(CfmsError::SchemaDrift(format!(
             "Database schema check failed (current_revision={:?}, expected_revision={}, missing_tables={}, column_mismatches={})",
             report.current_revision,
@@ -628,6 +627,7 @@ async fn handle_check(ctx: &AppContext, args: DatabaseCheckArgs) -> Result<()> {
             report.column_mismatches.len(),
         )));
     }
+    ctx.ui.render(&report);
     Ok(())
 }
 
@@ -715,7 +715,7 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
             emitted_alembic_path = Some(write_rendered_output(py_path, &rendered)?);
         }
 
-        let outcome = execute_hybrid_upgrade(&pool, Some(&paths), &target_ir, &hybrid_opts).await?;
+        let outcome = execute_hybrid_upgrade_with_plan(&pool, Some(&paths), plan, &hybrid_opts).await?;
         pool.close().await;
         ctx.ui.render(&DatabaseUpgradeReport {
             endpoint,
@@ -727,7 +727,7 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
     }
 
     if args.dry_run {
-        let outcome = execute_hybrid_upgrade(&pool, Some(&paths), &target_ir, &hybrid_opts).await?;
+        let outcome = execute_hybrid_upgrade_with_plan(&pool, Some(&paths), plan, &hybrid_opts).await?;
         pool.close().await;
         ctx.ui.render(&DatabaseUpgradeReport {
             endpoint,
@@ -739,7 +739,7 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
     }
 
     if plan.strategy == UpgradeStrategy::AlreadyAtTarget {
-        let outcome = execute_hybrid_upgrade(&pool, Some(&paths), &target_ir, &hybrid_opts).await?;
+        let outcome = execute_hybrid_upgrade_with_plan(&pool, Some(&paths), plan, &hybrid_opts).await?;
         pool.close().await;
         ctx.ui.render(&DatabaseUpgradeReport {
             endpoint,
@@ -824,7 +824,7 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
             plan.risk_audit.max_level.label()
         ),
     };
-    confirm_or_abort(&prompt, ctx.global.yes)?;
+    confirm_or_abort(&prompt, ctx.global.yes, ctx.ui.format())?;
 
     if plan.strategy == UpgradeStrategy::DelegateAlembic {
         let alembic_paths = paths.discover_alembic_paths().ok_or_else(|| {
@@ -881,7 +881,7 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
         return Ok(());
     }
 
-    let outcome = execute_hybrid_upgrade(&pool, Some(&paths), &target_ir, &hybrid_opts).await?;
+    let outcome = execute_hybrid_upgrade_with_plan(&pool, Some(&paths), plan, &hybrid_opts).await?;
     pool.close().await;
 
     ctx.ui.render(&DatabaseUpgradeReport {
@@ -898,10 +898,11 @@ async fn resolve_diff_endpoint(
     ws_paths: Option<&WorkspacePaths>,
     spec: &str,
     schema: &SchemaSourceArgs,
-) -> Result<(SchemaIr, Option<DatabaseKind>)> {
+    keep_live_pool: bool,
+) -> Result<(SchemaIr, Option<DatabaseKind>, Option<DbPool>)> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("builtin") {
-        return Ok((builtin_schema_ir(schema.include_extensions), None));
+        return Ok((builtin_schema_ir(schema.include_extensions), None, None));
     }
 
     if trimmed.eq_ignore_ascii_case("live") {
@@ -912,8 +913,11 @@ async fn resolve_diff_endpoint(
         let pool = ctx.connect_db(&paths).await?;
         let dialect = pool.kind();
         let ir = introspect_live_schema_ir(&pool, schema.include_extensions, None).await?;
+        if keep_live_pool {
+            return Ok((ir, Some(dialect), Some(pool)));
+        }
         pool.close().await;
-        return Ok((ir, Some(dialect)));
+        return Ok((ir, Some(dialect), None));
     }
 
     if trimmed.eq_ignore_ascii_case("code") {
@@ -922,7 +926,7 @@ async fn resolve_diff_endpoint(
             None => ctx.resolve_paths()?,
         };
         let ir = resolve_workspace_schema_ir(&paths, schema, true).await?;
-        return Ok((ir, None));
+        return Ok((ir, None, None));
     }
 
     let raw_path = Path::new(trimmed);
@@ -942,7 +946,7 @@ async fn resolve_diff_endpoint(
             .to_ascii_lowercase();
         if ext == "json" {
             let ir = load_schema_ir_file(&resolved_path, schema.include_extensions)?;
-            return Ok((ir, None));
+            return Ok((ir, None, None));
         }
         if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3") {
             let opts = SqliteConnectOptions::new()
@@ -956,7 +960,7 @@ async fn resolve_diff_endpoint(
             );
             let ir = introspect_live_schema_ir(&pool, schema.include_extensions, None).await?;
             pool.close().await;
-            return Ok((ir, Some(DatabaseKind::Sqlite)));
+            return Ok((ir, Some(DatabaseKind::Sqlite), None));
         }
         return Err(CfmsError::InvalidArgument(format!(
             "Unsupported file endpoint '{}'; pass `.ir.json`, `.db`/`.sqlite`, a directory, `live`, `code`, or `builtin`",
@@ -975,7 +979,7 @@ async fn resolve_diff_endpoint(
             false,
         )
         .await?;
-        return Ok((ir, None));
+        return Ok((ir, None, None));
     }
 
     Err(CfmsError::InvalidArgument(format!(
@@ -985,10 +989,12 @@ async fn resolve_diff_endpoint(
 
 async fn handle_diff(ctx: &AppContext, args: DatabaseDiffArgs) -> Result<()> {
     let ws_paths = ctx.resolve_paths().ok();
-    let (from_ir, from_dialect) =
-        resolve_diff_endpoint(ctx, ws_paths.as_ref(), &args.from, &args.schema).await?;
-    let (to_ir, to_dialect) =
-        resolve_diff_endpoint(ctx, ws_paths.as_ref(), &args.to, &args.schema).await?;
+    let from_is_live = args.from.trim().eq_ignore_ascii_case("live");
+    let (from_ir, from_dialect, live_from_pool) =
+        resolve_diff_endpoint(ctx, ws_paths.as_ref(), &args.from, &args.schema, from_is_live)
+            .await?;
+    let (to_ir, to_dialect, _) =
+        resolve_diff_endpoint(ctx, ws_paths.as_ref(), &args.to, &args.schema, false).await?;
 
     let dialect = match args.dialect {
         Some(CliSqlDialect::Sqlite) => DatabaseKind::Sqlite,
@@ -1034,10 +1040,7 @@ async fn handle_diff(ctx: &AppContext, args: DatabaseDiffArgs) -> Result<()> {
         .map(|dag| dag.pending_since(from_ir.schema_revision.as_deref()));
 
     let mut risk_audit = audit_diff_plan(&plan, Some(&to_ir), pending_alembic.as_ref());
-    if args.from.eq_ignore_ascii_case("live")
-        && let Some(ref paths) = ws_paths
-        && let Ok(pool) = ctx.connect_db(paths).await
-    {
+    if let Some(pool) = live_from_pool {
         run_live_preflight_checks(&pool, &plan, &mut risk_audit).await;
         pool.close().await;
     }
@@ -1199,35 +1202,49 @@ async fn handle_migrate(ctx: &AppContext, args: DatabaseMigrateArgs) -> Result<(
         )));
     }
 
-    if target_cfg.kind == DatabaseKind::Sqlite {
-        let sqlite_target = paths.resolve_sqlite_path(&target_cfg.file);
-        if let Some(parent) = sqlite_target.parent()
-            && !parent.as_os_str().is_empty()
+    let (target_opt, plan_preview_tables, plan_preview_extensions, plan_preview_warnings) =
+        if target_cfg.kind == DatabaseKind::Sqlite
+            && target_cfg.file != ":memory:"
+            && !paths.resolve_sqlite_path(&target_cfg.file).exists()
         {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+            let (ext_tables, _) = source_drift.partition_extra_tables();
+            let table_count = inspect_ir
+                .tables
+                .iter()
+                .filter(|(name, t)| {
+                    !t.ownership.is_extension() || ext_tables.iter().any(|e| e == *name)
+                })
+                .count();
+            (None, table_count, ext_tables, Vec::new())
+        } else {
+            let target = DbPool::connect(&target_cfg, &paths).await?;
+            let plan =
+                inspect_migration_readiness_with_ir(&source, &target, expected_ir.as_ref())
+                    .await?;
+            (
+                Some(target),
+                plan.table_count,
+                plan.extension_tables,
+                plan.warnings,
+            )
+        };
 
-    let target = DbPool::connect(&target_cfg, &paths).await?;
-    let plan =
-        inspect_migration_readiness_with_ir(&source, &target, expected_ir.as_ref()).await?;
-
-    for warning in &plan.warnings {
+    for warning in &plan_preview_warnings {
         ctx.ui.print_warning(warning);
     }
 
     if ctx.ui.format() == OutputFormat::Human && !ctx.global.yes {
         let mut preview = KeyValueTable::new("Database Migration Plan");
         preview
-            .row("Source", format!("{} ({})", source_endpoint, plan.source_dialect))
-            .row("Target", format!("{} ({})", target_endpoint, plan.target_dialect))
-            .row("Tables to Clone", plan.table_count.to_string())
+            .row("Source", format!("{} ({})", source_endpoint, source.kind()))
+            .row("Target", format!("{} ({})", target_endpoint, target_cfg.kind))
+            .row("Tables to Clone", plan_preview_tables.to_string())
             .row(
                 "Extension Tables",
-                if plan.extension_tables.is_empty() {
+                if plan_preview_extensions.is_empty() {
                     "None".to_string()
                 } else {
-                    plan.extension_tables.join(", ")
+                    plan_preview_extensions.join(", ")
                 },
             )
             .row(
@@ -1240,12 +1257,31 @@ async fn handle_migrate(ctx: &AppContext, args: DatabaseMigrateArgs) -> Result<(
     confirm_or_abort(
         &format!(
             "Clone {} ({}) into empty target {} ({})?",
-            source_endpoint, plan.source_dialect, target_endpoint, plan.target_dialect
+            source_endpoint,
+            source.kind(),
+            target_endpoint,
+            target_cfg.kind
         ),
         ctx.global.yes,
+        ctx.ui.format(),
     )?;
 
-    let total_steps = (plan.table_count * 2 + 2) as u64;
+    let target = match target_opt {
+        Some(t) => t,
+        None => {
+            if target_cfg.kind == DatabaseKind::Sqlite && target_cfg.file != ":memory:" {
+                let sqlite_target = paths.resolve_sqlite_path(&target_cfg.file);
+                if let Some(parent) = sqlite_target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            DbPool::connect(&target_cfg, &paths).await?
+        }
+    };
+
+    let total_steps = (plan_preview_tables * 2 + 2) as u64;
     let pb = match ctx.ui.format() {
         OutputFormat::Human => {
             let bar = ProgressBar::with_draw_target(Some(total_steps), ProgressDrawTarget::stderr());
@@ -1308,6 +1344,7 @@ async fn handle_stamp(ctx: &AppContext, args: DatabaseStampArgs) -> Result<()> {
             if args.force { " (FORCED)" } else { "" }
         ),
         ctx.global.yes,
+        ctx.ui.format(),
     )?;
 
     let pool = DbPool::connect(&db_cfg, &paths).await?;
@@ -1324,7 +1361,8 @@ async fn handle_stamp(ctx: &AppContext, args: DatabaseStampArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cli::GlobalOpts;
-    use crate::db::{migrate_database_contents, upgrade_database_schema};
+    use crate::db::schema::migrations::upgrade_database_schema;
+    use crate::db::transfer::migrate_database_contents;
     use sqlx::Row;
     use tempfile::tempdir;
 

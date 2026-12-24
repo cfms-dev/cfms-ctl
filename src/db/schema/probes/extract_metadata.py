@@ -302,8 +302,10 @@ def _extract_server_default(
         return {"kind": "boolean", "value": lower == "true"}
     if lower in ("current_timestamp", "current_timestamp()", "now()"):
         return {"kind": "current_timestamp"}
-    if raw.lstrip("+-").isdigit():
+    try:
         return {"kind": "integer", "value": int(raw)}
+    except ValueError:
+        pass
     if raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
         return {"kind": "string", "value": raw[1:-1].replace("''", "'")}
 

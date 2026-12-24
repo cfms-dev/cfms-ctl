@@ -1,12 +1,11 @@
 //! `cfms-ctl doctor`: Non-destructive comprehensive diagnostics across workspace paths,
 //! runtime lock state, configuration health, storage reachability, and live database schema drift.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use crate::cli::doctor::DoctorArgs;
 use crate::core::{
     ConfigDocument, Result, RuntimeLock, ServerConfigSummary, StorageProviderKind, WorkspacePaths,
@@ -49,6 +48,8 @@ pub struct DoctorReport {
     pub storage_health: Option<StorageHealthReport>,
     pub database_schema: Option<SchemaDriftReport>,
     pub database_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub healthy: bool,
 }
 
@@ -204,6 +205,10 @@ impl CommandReport for DoctorReport {
             ui.print_warning(&format!("Database inspection failed: {err}"));
         }
 
+        for warning in &self.warnings {
+            ui.print_warning(warning);
+        }
+
         println!();
         if self.healthy {
             ui.print_success("All inspected CFMS workspace, storage, and schema checks passed.");
@@ -213,12 +218,16 @@ impl CommandReport for DoctorReport {
     }
 }
 
+struct DoctorProgressState {
+    finished: bool,
+    reveal_task: Option<JoinHandle<()>>,
+}
+
 /// Delayed spinner that stays hidden during sub-250ms local diagnostics and reveals smoothly on
 /// `stderr` whenever I/O-bound checks take noticeable wall-clock time.
 struct DelayedDoctorProgress {
     bar: ProgressBar,
-    done: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    state: Arc<Mutex<DoctorProgressState>>,
 }
 
 impl DelayedDoctorProgress {
@@ -231,27 +240,29 @@ impl DelayedDoctorProgress {
         }
         bar.set_message(initial_msg.to_string());
 
-        let done = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
+        let state = Arc::new(Mutex::new(DoctorProgressState {
+            finished: false,
+            reveal_task: None,
+        }));
 
         if format == OutputFormat::Human {
             let bar_bg = bar.clone();
-            let done_bg = Arc::clone(&done);
-            let notify_bg = Arc::clone(&notify);
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = tokio::time::sleep(DOCTOR_SPINNER_REVEAL_DELAY) => {
-                        if !done_bg.load(Ordering::Acquire) {
-                            bar_bg.set_draw_target(ProgressDrawTarget::stderr());
-                            bar_bg.enable_steady_tick(DOCTOR_SPINNER_TICK_INTERVAL);
-                        }
-                    }
-                    () = notify_bg.notified() => {}
+            let state_bg = Arc::clone(&state);
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(DOCTOR_SPINNER_REVEAL_DELAY).await;
+                if let Ok(guard) = state_bg.lock()
+                    && !guard.finished
+                {
+                    bar_bg.set_draw_target(ProgressDrawTarget::stderr());
+                    bar_bg.enable_steady_tick(DOCTOR_SPINNER_TICK_INTERVAL);
                 }
             });
+            if let Ok(mut guard) = state.lock() {
+                guard.reveal_task = Some(handle);
+            }
         }
 
-        Self { bar, done, notify }
+        Self { bar, state }
     }
 
     fn set_stage(&self, msg: impl Into<String>) {
@@ -259,8 +270,13 @@ impl DelayedDoctorProgress {
     }
 
     fn finish(&self) {
-        if !self.done.swap(true, Ordering::AcqRel) {
-            self.notify.notify_waiters();
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.finished
+        {
+            guard.finished = true;
+            if let Some(handle) = guard.reveal_task.take() {
+                handle.abort();
+            }
             self.bar.finish_and_clear();
         }
     }
@@ -384,6 +400,7 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
     let mut storage_health = None;
     let mut database_schema = None;
     let mut database_error = None;
+    let mut warnings = Vec::new();
 
     if config_exists {
         progress.set_stage("Parsing and validating config.toml...");
@@ -396,7 +413,7 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
                     }
                     if !args.skip_db {
                         progress.set_stage("Extracting target schema contract...");
-                        let target_ir = extract_code_schema_ir(
+                        let target_ir = match extract_code_schema_ir(
                             &paths,
                             ExtractorMode::Auto,
                             None,
@@ -405,17 +422,30 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
                             true,
                         )
                         .await
-                        .unwrap_or_else(|_| builtin_schema_ir(false));
+                        {
+                            Ok(ir) => ir,
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "Schema contract extraction failed ({err}); fell back to built-in schema IR"
+                                ));
+                                builtin_schema_ir(false)
+                            }
+                        };
 
                         progress.set_stage("Connecting to database and inspecting schema drift...");
-                        match DbPool::connect(&summary.database, &paths).await {
-                            Ok(pool) => {
-                                match SchemaInspector::inspect_against_ir(&pool, &target_ir).await {
-                                    Ok(report) => database_schema = Some(report),
-                                    Err(e) => database_error = Some(e.to_string()),
+                        match doc.database_config() {
+                            Ok(db_cfg) => match DbPool::connect(&db_cfg, &paths).await {
+                                Ok(pool) => {
+                                    match SchemaInspector::inspect_against_ir(&pool, &target_ir)
+                                        .await
+                                    {
+                                        Ok(report) => database_schema = Some(report),
+                                        Err(e) => database_error = Some(e.to_string()),
+                                    }
+                                    pool.close().await;
                                 }
-                                pool.close().await;
-                            }
+                                Err(e) => database_error = Some(e.to_string()),
+                            },
                             Err(e) => database_error = Some(e.to_string()),
                         }
                     }
@@ -460,6 +490,7 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
         storage_health,
         database_schema,
         database_error,
+        warnings,
         healthy,
     })
 }

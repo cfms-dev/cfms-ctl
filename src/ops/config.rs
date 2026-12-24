@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use comfy_table::{Cell, Color};
-use rand::Rng;
 use serde::Serialize;
 use serde_json::Value;
 use toml_edit::{Item, Table, Value as TomlValue, value};
@@ -267,9 +266,15 @@ fn handle_fill_pepper(ctx: &AppContext) -> Result<()> {
         ));
     }
 
-    let summary = doc.summary()?;
+    let has_pepper = doc
+        .document()
+        .get("security")
+        .and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("pepper"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
 
-    if summary.has_pepper {
+    if has_pepper {
         let report = PepperFillReport {
             config_path: paths.config_path.display().to_string(),
             backup_path: None,
@@ -279,9 +284,7 @@ fn handle_fill_pepper(ctx: &AppContext) -> Result<()> {
         return Ok(());
     }
 
-    let mut random_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut random_bytes);
-    let pepper_hex = hex::encode(random_bytes);
+    let pepper_hex = crate::ops::user::password::generate_random_hex(32);
 
     let root = doc.document_mut();
     if !root.contains_key("security") {
@@ -297,10 +300,10 @@ fn handle_fill_pepper(ctx: &AppContext) -> Result<()> {
         && let Some(val_mut) = existing_pepper.as_value_mut()
     {
         let existing_decor = val_mut.decor().clone();
-        *val_mut = TomlValue::from(pepper_hex);
+        *val_mut = TomlValue::from(pepper_hex.as_str());
         *val_mut.decor_mut() = existing_decor;
     } else {
-        sec_table.insert("pepper", value(pepper_hex));
+        sec_table.insert("pepper", value(pepper_hex.as_str()));
     }
 
     let backup_path = doc.save_with_backup()?;
@@ -400,6 +403,7 @@ fn handle_sync_template(ctx: &AppContext, args: ConfigSyncTemplateArgs) -> Resul
     confirm_or_abort(
         "Back up config.toml and apply these configuration changes?",
         ctx.global.yes,
+        ctx.ui.format(),
     )?;
 
     let backup_path = current_doc.save_with_backup()?;
@@ -539,8 +543,7 @@ pub fn parse_set_many_payload(raw_json: &str) -> Result<BTreeMap<String, OptionU
                 "Invalid options update JSON at '{key}.expected_revision': Input should be a valid non-negative integer"
             )));
         };
-        let rev_str = rev_num.to_string();
-        let Ok(expected_revision) = rev_str.parse::<u64>() else {
+        let Some(expected_revision) = rev_num.as_u64() else {
             return Err(CfmsError::Config(format!(
                 "Invalid options update JSON at '{key}.expected_revision': Input should be a valid non-negative integer"
             )));

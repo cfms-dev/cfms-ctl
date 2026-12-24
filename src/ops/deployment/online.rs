@@ -1,7 +1,7 @@
 //! Configurable GitHub Releases client for `cfms-ctl deployment check`, `update`,
 //! `install --from-github`, and `adopt --from-github`.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use crate::core::{CfmsError, Result};
 use crate::ops::extension::version::CfmsServerVersion;
 use crate::ui::OutputFormat;
 
-use super::archive::parse_checksum_file_for_asset;
+use super::archive::parse_checksum_str_for_asset;
 use super::manifest::validate_sha256_hex;
 use super::models::{
     DeploymentCheckReport, GitHubAssetSummary, MAX_CHECKSUM_BYTES, MAX_PACKAGE_BYTES,
@@ -246,23 +246,11 @@ fn candidate_tags(raw_version: &str) -> Vec<String> {
     }
 }
 
-/// Resolve release metadata from GitHub REST API and verify `SHA256SUMS.txt` + optional asset `digest`.
-pub async fn check_github_release(
-    online: &OnlineReleaseArgs,
+/// Build a [`DeploymentCheckReport`] from an already-resolved GitHub release (avoids a second API fetch).
+pub fn check_report_from_resolved(
+    resolved: &ResolvedGitHubRelease,
     current_version: Option<&str>,
-    require_github_digest: bool,
 ) -> Result<DeploymentCheckReport> {
-    let cfg = resolve_online_config(online.repo.as_deref())?;
-    check_github_release_with_config(&cfg, online, current_version, require_github_digest).await
-}
-
-pub async fn check_github_release_with_config(
-    cfg: &OnlineClientConfig,
-    online: &OnlineReleaseArgs,
-    current_version: Option<&str>,
-    require_github_digest: bool,
-) -> Result<DeploymentCheckReport> {
-    let resolved = fetch_and_resolve_release_with_config(cfg, online, require_github_digest).await?;
     let update_available = match current_version {
         None => true,
         Some(cur_raw) => {
@@ -279,17 +267,28 @@ pub async fn check_github_release_with_config(
     };
 
     Ok(DeploymentCheckReport {
-        repository: resolved.repository,
+        repository: resolved.repository.clone(),
         current_version: current_version.map(str::to_string),
-        target_version: resolved.version,
-        tag_name: resolved.tag_name,
+        target_version: resolved.version.clone(),
+        tag_name: resolved.tag_name.clone(),
         prerelease: resolved.prerelease,
         update_available,
-        asset: resolved.asset,
-        release_url: resolved.release_url,
-        published_at: resolved.published_at,
-        warnings: resolved.warnings,
+        asset: resolved.asset.clone(),
+        release_url: resolved.release_url.clone(),
+        published_at: resolved.published_at.clone(),
+        warnings: resolved.warnings.clone(),
     })
+}
+
+/// Resolve release metadata from GitHub REST API and verify `SHA256SUMS.txt` + optional asset `digest`.
+pub async fn check_github_release_with_config(
+    cfg: &OnlineClientConfig,
+    online: &OnlineReleaseArgs,
+    current_version: Option<&str>,
+    require_github_digest: bool,
+) -> Result<DeploymentCheckReport> {
+    let resolved = fetch_and_resolve_release_with_config(cfg, online, require_github_digest).await?;
+    check_report_from_resolved(&resolved, current_version)
 }
 
 pub async fn fetch_and_resolve_release(
@@ -360,10 +359,18 @@ pub async fn fetch_and_resolve_release_with_config(
 
     let sums_url = parse_safe_url(&sums_asset.browser_download_url, "SHA256SUMS.txt")?;
     let sums_bytes = download_bounded_bytes(&asset_client, sums_url, MAX_CHECKSUM_BYTES).await?;
-    let temp_dir = tempfile::Builder::new().prefix("cfms-sums-").tempdir()?;
-    let sums_file = temp_dir.path().join("SHA256SUMS.txt");
-    fs::write(&sums_file, &sums_bytes)?;
-    let sums_digest = parse_checksum_file_for_asset(&sums_file, &selected.name)?.ok_or_else(|| {
+    let sums_raw = String::from_utf8(sums_bytes).map_err(|err| {
+        CfmsError::ArchiveIntegrity(format!(
+            "`SHA256SUMS.txt` in release '{}' is not valid UTF-8: {err}",
+            api_rel.tag_name
+        ))
+    })?;
+    let sums_digest = parse_checksum_str_for_asset(
+        &sums_raw,
+        "SHA256SUMS.txt",
+        &selected.name,
+    )?
+    .ok_or_else(|| {
         CfmsError::ArchiveIntegrity(format!(
             "`SHA256SUMS.txt` in release '{}' contains no digest for '{}'",
             api_rel.tag_name, selected.name
@@ -497,6 +504,16 @@ async fn fetch_api_release(
     })
 }
 
+fn truncate_error_snippet(body: &str, max_chars: usize) -> String {
+    let snippet = body.trim();
+    if snippet.is_empty() {
+        String::new()
+    } else {
+        let truncated: String = snippet.chars().take(max_chars).collect();
+        format!(": {truncated}")
+    }
+}
+
 async fn format_github_http_error(resp: reqwest::Response) -> CfmsError {
     let status = resp.status();
     let hint = if status == reqwest::StatusCode::FORBIDDEN
@@ -507,14 +524,9 @@ async fn format_github_http_error(resp: reqwest::Response) -> CfmsError {
         ""
     };
     let body = resp.text().await.unwrap_or_default();
-    let snippet = body.trim();
     CfmsError::Deployment(format!(
         "GitHub Releases API returned HTTP {status}{hint}{}",
-        if snippet.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", &snippet[..snippet.len().min(240)])
-        }
+        truncate_error_snippet(&body, 240)
     ))
 }
 
@@ -762,7 +774,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tgz_path = tmp.path().join("cfms-on-websocket-0.16.0.tar.gz");
         let sha = write_test_targz(&tgz_path, "0.16.0", b"print('v16')\n");
-        let bytes = fs::read(&tgz_path).unwrap();
+        let bytes = std::fs::read(&tgz_path).unwrap();
         let sums = format!("{sha}  cfms-on-websocket-0.16.0.tar.gz\n");
 
         let (mock_url, handle) = spawn_mock_github_server(
@@ -809,5 +821,13 @@ mod tests {
         assert!(dl.package_path.is_file());
 
         handle.abort();
+    }
+
+    #[test]
+    fn format_github_http_error_truncates_multibyte_utf8_safely() {
+        let body = "错".repeat(300);
+        let msg = truncate_error_snippet(&body, 240);
+        assert_eq!(msg.chars().count(), 242); // ": " + 240 chars
+        assert!(msg.starts_with(": 错"));
     }
 }
