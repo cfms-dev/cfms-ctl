@@ -8,7 +8,7 @@ pub mod selection;
 pub mod stream;
 pub mod verify;
 
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::ProgressBar;
 use crate::cli::backup::{BackupCommand, BackupInfoArgs};
 use crate::core::Result;
 use crate::ops::AppContext;
@@ -34,19 +34,12 @@ fn handle_info(ctx: &AppContext, args: BackupInfoArgs) -> Result<()> {
 
 /// Build a shared stderr progress bar hidden in JSON output mode.
 pub(super) fn backup_progress_bar(format: OutputFormat, len: u64) -> ProgressBar {
-    match format {
-        OutputFormat::Human => {
-            let bar = ProgressBar::with_draw_target(Some(len), ProgressDrawTarget::stderr());
-            let style = ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} {msg}",
-            )
-            .unwrap_or_else(|_| ProgressStyle::default_bar())
-            .progress_chars("##-");
-            bar.set_style(style);
-            bar
-        }
-        OutputFormat::Json => ProgressBar::hidden(),
-    }
+    crate::ui::report::create_progress_bar(
+        format,
+        Some(len),
+        "{spinner:.green} [{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} {msg}",
+        "",
+    )
 }
 
 #[cfg(test)]

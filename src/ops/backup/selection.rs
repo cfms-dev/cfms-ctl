@@ -499,8 +499,7 @@ pub(crate) async fn prepare_source_export_plan(
         }
     }
 
-    let (_, mut deferred_cols, ordered_names) =
-        infer_transfer_metadata(&export_ir, source.kind());
+    let (_, _, ordered_names) = infer_transfer_metadata(&export_ir, source.kind());
     let use_node_hierarchy = wanted_tables.contains("nodes")
         && wanted_tables.contains("folders")
         && wanted_tables.contains("documents")
@@ -508,9 +507,6 @@ pub(crate) async fn prepare_source_export_plan(
             .tables
             .get("nodes")
             .is_some_and(|n| n.column("parent_id").is_some());
-    if use_node_hierarchy && let Some(node_def) = deferred_cols.get_mut("nodes") {
-        node_def.retain(|col| col != "parent_id");
-    }
 
     let transfer_tables: BTreeMap<String, TransferTable> = export_ir
         .tables

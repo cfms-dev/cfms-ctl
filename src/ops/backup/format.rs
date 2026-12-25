@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use aes_gcm::{
-    Aes256Gcm, Key, Nonce,
+    Aes256Gcm, Nonce,
     aead::{AeadInOut, KeyInit, Tag, inout::InOutBuf},
 };
 use base64::{Engine as _, engine::general_purpose};
@@ -375,11 +375,10 @@ pub fn decode_backup_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
             &general_purpose::URL_SAFE_NO_PAD
         };
         if let Ok(decoded) = engine.decode(trimmed) {
-            let mut decoded = Zeroizing::new(decoded);
+            let decoded = Zeroizing::new(decoded);
             if decoded.len() == 32 {
                 let mut key = Zeroizing::new([0u8; 32]);
                 key.copy_from_slice(&decoded);
-                decoded.zeroize();
                 return Ok(key);
             }
         }
@@ -953,8 +952,8 @@ fn derive_chunk_cipher(
         .expand(&info, &mut *subkey)
         .map_err(|_| CfmsError::Backup("HKDF subkey derivation failed".to_string()))?;
 
-    let key = Key::<Aes256Gcm>::from(*subkey);
-    Ok(Aes256Gcm::new(&key))
+    Aes256Gcm::new_from_slice(&*subkey)
+        .map_err(|_| CfmsError::Backup("Invalid derived AES-256-GCM key length".to_string()))
 }
 
 fn build_chunk_nonce(nonce_prefix: &[u8; 7], chunk_idx: u32, is_final: bool) -> [u8; 12] {

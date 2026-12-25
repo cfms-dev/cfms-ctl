@@ -56,6 +56,7 @@ pub struct DownloadedGitHubPackage {
     pub release: ResolvedGitHubRelease,
     pub package_path: PathBuf,
     pub sha256: String,
+    pub size_bytes: u64,
     _temp_dir: TempDir,
 }
 
@@ -688,6 +689,7 @@ pub async fn download_verified_github_release(
         release: resolved,
         package_path: dest_path,
         sha256: actual_sha256,
+        size_bytes: total,
         _temp_dir: temp_dir,
     })
 }

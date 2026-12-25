@@ -7,8 +7,7 @@ use cfms_ctl::ops;
 use cfms_ctl::ui::UiConsole;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let default_directive = if cli.global.verbose {
@@ -28,7 +27,19 @@ async fn main() -> ExitCode {
 
     let ui = UiConsole::new(cli.global.output);
 
-    match ops::execute(cli, &ui).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let cfms_err = cfms_ctl::core::CfmsError::Io(err);
+            ui.render_error(&cfms_err);
+            return ExitCode::from(cfms_err.exit_code());
+        }
+    };
+
+    match runtime.block_on(ops::execute(cli, &ui)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             ui.render_error(&err);

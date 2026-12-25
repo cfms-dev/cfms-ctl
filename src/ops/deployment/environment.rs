@@ -95,7 +95,7 @@ pub fn plan_environment_options(
 
 /// Discover `uv` binary path (`CFMS_UV` env override or `uv` on `PATH`).
 #[must_use]
-pub fn resolve_uv_program() -> PathBuf {
+pub(crate) fn resolve_uv_program() -> PathBuf {
     if let Ok(explicit) = std::env::var("CFMS_UV")
         && !explicit.trim().is_empty()
     {
@@ -122,6 +122,7 @@ pub async fn check_target_python_compatibility(
             .arg("-c")
             .arg("import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -147,7 +148,7 @@ pub async fn check_target_python_compatibility(
 
 /// Locate the project's virtual environment Python binary after `uv sync`.
 #[must_use]
-pub fn project_venv_python(paths: &WorkspacePaths) -> PathBuf {
+pub(crate) fn project_venv_python(paths: &WorkspacePaths) -> PathBuf {
     if cfg!(windows) {
         paths.project_root.join(".venv").join("Scripts").join("python.exe")
     } else {
@@ -186,7 +187,10 @@ pub async fn sync_python_environment(
             let candidate_venv = project_venv_python(paths);
             let venv_python = if candidate_venv.is_file() {
                 candidate_venv
-            } else if let Some(first) = discover_python_candidates(paths).into_iter().next() {
+            } else if let Some(first) = discover_python_candidates(paths)
+                .into_iter()
+                .find(|c| c.prefix_args.is_empty())
+            {
                 first.program
             } else {
                 return Err(CfmsError::Deployment(format!(
@@ -221,6 +225,7 @@ async fn run_uv_command(
     let mut cmd = Command::new(uv_prog);
     cmd.args(args)
         .current_dir(cwd)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -22,7 +22,7 @@ use super::models::{
 
 /// Compute lowercase hexadecimal SHA-256 digest of a byte buffer.
 #[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
@@ -61,14 +61,8 @@ pub fn hash_file_sha256(path: &Path) -> Result<(String, u64)> {
 }
 
 /// Verify that a string is a normalized 64-character lowercase hexadecimal SHA-256 digest.
-pub fn validate_sha256_hex(raw: &str, context: &str) -> Result<String> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CfmsError::ArchiveIntegrity(format!(
-            "Invalid SHA-256 digest in {context}: expected 64 hex characters, got '{raw}'"
-        )));
-    }
-    Ok(normalized)
+pub(crate) fn validate_sha256_hex(raw: &str, context: &str) -> Result<String> {
+    crate::core::archive::validate_sha256_hex(raw, context)
 }
 
 fn matches_dir_prefix(rel_posix: &str, prefix: &str) -> bool {
@@ -86,6 +80,7 @@ pub fn validate_manifest_rel_path(raw: &str) -> Result<String> {
     if raw.is_empty()
         || raw.contains('\\')
         || raw.contains('\0')
+        || raw.contains(':')
         || raw.starts_with('/')
         || raw.ends_with('/')
     {

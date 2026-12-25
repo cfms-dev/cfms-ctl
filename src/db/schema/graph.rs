@@ -3,8 +3,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use petgraph::algo::tarjan_scc;
-use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::db::backend::DatabaseKind;
@@ -12,17 +10,18 @@ use crate::db::schema::ir::{ForeignKeyIr, SchemaIr, TableIr};
 
 /// Directed edge `parent_table -> child_table` derived from a foreign key.
 #[derive(Debug, Clone)]
-pub struct FkDependencyEdge {
-    pub child_table: String,
-    pub fk_name: String,
-    pub columns: Vec<String>,
-    pub nullable: bool,
-    pub explicit_defer: bool,
+struct FkDependencyEdge {
+    target: usize,
+    child_table: String,
+    fk_name: String,
+    columns: Vec<String>,
+    nullable: bool,
+    explicit_defer: bool,
 }
 
 /// Cycle-breaking and topological table ordering plan for a schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchemaGraphPlan {
+pub(crate) struct SchemaGraphPlan {
     /// Forward dependency order (`CREATE TABLE` / data import order): parents before children.
     pub creation_order: Vec<String>,
     /// Reverse dependency order (`DROP TABLE` order): children before parents.
@@ -32,33 +31,33 @@ pub struct SchemaGraphPlan {
     /// Column names corresponding to deferred cyclic FKs (`table -> [col_names]`).
     pub deferred_columns_by_table: BTreeMap<String, Vec<String>>,
     /// All non-trivial strongly connected components broken during scheduling.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cyclic_sccs: Vec<Vec<String>>,
 }
 
-/// Analyze table foreign-key dependencies using `petgraph::algo::tarjan_scc` and
+/// Analyze table foreign-key dependencies using Tarjan's SCC algorithm and
 /// produce a deterministic DAG creation order + deferred cycle-breaking foreign keys.
 #[must_use]
-pub fn plan_schema_graph(ir: &SchemaIr, dialect: DatabaseKind) -> SchemaGraphPlan {
+pub(crate) fn plan_schema_graph(ir: &SchemaIr, dialect: DatabaseKind) -> SchemaGraphPlan {
     plan_table_subset(&ir.tables, dialect)
 }
 
-/// Analyze a subset/map of tables using `tarjan_scc` + deterministic Kahn topological sort.
+/// Analyze a subset/map of tables using Tarjan's SCC + deterministic Kahn topological sort.
 #[must_use]
-pub fn plan_table_subset(
+pub(crate) fn plan_table_subset(
     tables: &BTreeMap<String, TableIr>,
     dialect: DatabaseKind,
 ) -> SchemaGraphPlan {
     let table_names: Vec<String> = tables.keys().cloned().collect();
-    let mut graph = DiGraph::<String, FkDependencyEdge>::new();
-    let mut node_map: BTreeMap<String, NodeIndex> = BTreeMap::new();
-
-    for name in &table_names {
-        let idx = graph.add_node(name.clone());
-        node_map.insert(name.clone(), idx);
-    }
+    let node_map: BTreeMap<&str, usize> = table_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<FkDependencyEdge>> = vec![Vec::new(); table_names.len()];
 
     for (child_name, table) in tables {
-        let Some(&child_idx) = node_map.get(child_name) else {
+        let Some(&child_idx) = node_map.get(child_name.as_str()) else {
             continue;
         };
         for fk in &table.foreign_keys {
@@ -66,22 +65,19 @@ pub fn plan_table_subset(
                 // Self-referencing FK (e.g. `document_revisions.parent_revision_id`) does not block CREATE TABLE.
                 continue;
             }
-            let Some(&parent_idx) = node_map.get(&fk.ref_table) else {
+            let Some(&parent_idx) = node_map.get(fk.ref_table.as_str()) else {
                 continue;
             };
             let fk_name = fk.effective_name(child_name, dialect);
             let nullable = fk_columns_nullable(table, fk);
-            graph.add_edge(
-                parent_idx,
-                child_idx,
-                FkDependencyEdge {
-                    child_table: child_name.clone(),
-                    fk_name,
-                    columns: fk.columns.clone(),
-                    nullable,
-                    explicit_defer: fk.defer_on_create,
-                },
-            );
+            adj[parent_idx].push(FkDependencyEdge {
+                target: child_idx,
+                child_table: child_name.clone(),
+                fk_name,
+                columns: fk.columns.clone(),
+                nullable,
+                explicit_defer: fk.defer_on_create,
+            });
         }
     }
 
@@ -93,8 +89,8 @@ pub fn plan_table_subset(
     // Iteratively find strongly connected components and remove the highest-priority
     // nullable/feedback edge inside each cycle until the graph is a strict DAG.
     loop {
-        let sccs = tarjan_scc(&graph);
-        let multi_sccs: Vec<Vec<NodeIndex>> = sccs
+        let sccs = tarjan_scc(&adj);
+        let multi_sccs: Vec<Vec<usize>> = sccs
             .into_iter()
             .filter(|comp| comp.len() > 1)
             .collect();
@@ -103,20 +99,19 @@ pub fn plan_table_subset(
         }
 
         for comp in multi_sccs {
-            let comp_set: BTreeSet<NodeIndex> = comp.iter().copied().collect();
+            let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
             let mut comp_names: Vec<String> =
-                comp.iter().map(|idx| graph[*idx].clone()).collect();
+                comp.iter().map(|&idx| table_names[idx].clone()).collect();
             comp_names.sort();
             if recorded_sccs.insert(comp_names.clone()) {
                 cyclic_sccs.push(comp_names);
             }
 
-            let mut candidate_edges = Vec::new();
+            let mut candidate_edges: Vec<(usize, usize)> = Vec::new();
             for &u in &comp {
-                for edge in graph.edges(u) {
-                    use petgraph::visit::EdgeRef;
-                    if comp_set.contains(&edge.target()) {
-                        candidate_edges.push((edge.id(), edge.weight().clone()));
+                for (edge_idx, edge) in adj[u].iter().enumerate() {
+                    if comp_set.contains(&edge.target) {
+                        candidate_edges.push((u, edge_idx));
                     }
                 }
             }
@@ -125,7 +120,9 @@ pub fn plan_table_subset(
             // 1. Nullable FK columns first (can be NULL during data backfill)
             // 2. Explicit `defer_on_create` hint second
             // 3. Lexical `(child_table, fk_name)` ascending
-            candidate_edges.sort_by(|(_, a), (_, b)| {
+            candidate_edges.sort_by(|&(u_a, idx_a), &(u_b, idx_b)| {
+                let a = &adj[u_a][idx_a];
+                let b = &adj[u_b][idx_b];
                 b.nullable
                     .cmp(&a.nullable)
                     .then_with(|| b.explicit_defer.cmp(&a.explicit_defer))
@@ -133,18 +130,18 @@ pub fn plan_table_subset(
                     .then_with(|| a.fk_name.cmp(&b.fk_name))
             });
 
-            if let Some((edge_id, chosen)) = candidate_edges.into_iter().next() {
+            if let Some((u, edge_idx)) = candidate_edges.into_iter().next() {
+                let chosen = adj[u].remove(edge_idx);
                 deferred_fks_by_table
                     .entry(chosen.child_table.clone())
                     .or_default()
-                    .insert(chosen.fk_name.clone());
+                    .insert(chosen.fk_name);
                 let cols = deferred_columns_by_table
                     .entry(chosen.child_table)
                     .or_default();
                 for col in chosen.columns {
                     cols.insert(col);
                 }
-                graph.remove_edge(edge_id);
             } else {
                 break;
             }
@@ -169,7 +166,7 @@ pub fn plan_table_subset(
         }
     }
 
-    let creation_order = deterministic_toposort(&graph);
+    let creation_order = deterministic_toposort(&table_names, &adj);
     let mut drop_order = creation_order.clone();
     drop_order.reverse();
     cyclic_sccs.sort();
@@ -188,6 +185,65 @@ pub fn plan_table_subset(
     }
 }
 
+fn tarjan_scc(adj: &[Vec<FkDependencyEdge>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        adj: &'a [Vec<FkDependencyEdge>],
+        next_index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.next_index);
+        st.lowlink[v] = st.next_index;
+        st.next_index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for edge in &st.adj[v] {
+            let w = edge.target;
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap_or(usize::MAX));
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].unwrap_or(usize::MAX) {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(comp);
+        }
+    }
+
+    let n = adj.len();
+    let mut st = State {
+        adj,
+        next_index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
+}
+
 fn fk_columns_nullable(table: &TableIr, fk: &ForeignKeyIr) -> bool {
     fk.columns
         .iter()
@@ -195,41 +251,41 @@ fn fk_columns_nullable(table: &TableIr, fk: &ForeignKeyIr) -> bool {
 }
 
 /// Kahn's algorithm with a min-heap so independent tables follow sorted lexical order.
-fn deterministic_toposort(graph: &DiGraph<String, FkDependencyEdge>) -> Vec<String> {
-    let n = graph.node_count();
+fn deterministic_toposort(table_names: &[String], adj: &[Vec<FkDependencyEdge>]) -> Vec<String> {
+    let n = table_names.len();
     let mut indegree = vec![0usize; n];
-    for edge in graph.raw_edges() {
-        indegree[edge.target().index()] += 1;
+    for edges in adj {
+        for edge in edges {
+            indegree[edge.target] += 1;
+        }
     }
 
     let mut ready: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
-    for idx in graph.node_indices() {
-        let i = idx.index();
+    for (i, name) in table_names.iter().enumerate() {
         if indegree[i] == 0 {
-            ready.push(Reverse((graph[idx].clone(), i)));
+            ready.push(Reverse((name.clone(), i)));
         }
     }
 
     let mut order = Vec::with_capacity(n);
     while let Some(Reverse((name, u))) = ready.pop() {
         order.push(name);
-        let u_idx = NodeIndex::new(u);
-        for neighbor in graph.neighbors_directed(u_idx, petgraph::Direction::Outgoing) {
-            let v = neighbor.index();
+        for edge in &adj[u] {
+            let v = edge.target;
             indegree[v] = indegree[v].saturating_sub(1);
             if indegree[v] == 0 {
-                ready.push(Reverse((graph[neighbor].clone(), v)));
+                ready.push(Reverse((table_names[v].clone(), v)));
             }
         }
     }
 
     // Fallback safety if graph had unexpected unremoved edge: append any unvisited deterministically.
     if order.len() < n {
-        let placed: BTreeSet<String> = order.iter().cloned().collect();
-        let mut remaining: Vec<String> = graph
-            .node_indices()
-            .map(|idx| graph[idx].clone())
-            .filter(|name| !placed.contains(name))
+        let placed: BTreeSet<&str> = order.iter().map(String::as_str).collect();
+        let mut remaining: Vec<String> = table_names
+            .iter()
+            .filter(|name| !placed.contains(name.as_str()))
+            .cloned()
             .collect();
         remaining.sort();
         order.extend(remaining);
@@ -239,11 +295,11 @@ fn deterministic_toposort(graph: &DiGraph<String, FkDependencyEdge>) -> Vec<Stri
 }
 
 /// Serial columns, deferred FK cycle columns per table, and safe table creation order.
-pub type TransferMetadata = (Vec<(String, String)>, BTreeMap<String, Vec<String>>, Vec<String>);
+pub(crate) type TransferMetadata = (Vec<(String, String)>, BTreeMap<String, Vec<String>>, Vec<String>);
 
 /// Detect `SERIAL`/`BIGSERIAL` columns and deferred FK cycle backfill columns dynamically from a [`SchemaIr`].
 #[must_use]
-pub fn infer_transfer_metadata(
+pub(crate) fn infer_transfer_metadata(
     ir: &SchemaIr,
     dialect: DatabaseKind,
 ) -> TransferMetadata {

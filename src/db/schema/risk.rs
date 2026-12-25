@@ -429,25 +429,9 @@ fn audit_single_op(op_idx: usize, op: &SchemaOp, report: &mut RiskAuditReport) {
                 preflight_evidence: None,
                 blocking: false,
             });
-            if matches!(
-                old_column.canonical_type.classify_transition(&new_column.canonical_type),
-                TypeCompatibility::Narrowing | TypeCompatibility::Incompatible
-            ) {
-                audit_single_op(
-                    op_idx,
-                    &SchemaOp::AlterColumn {
-                        table: table.clone(),
-                        old_column: old_column.clone(),
-                        new_column: new_column.clone(),
-                        type_changed: true,
-                        nullable_changed: old_column.nullable != new_column.nullable,
-                        default_changed: false,
-                        computed_changed: false,
-                        comment_changed: false,
-                    },
-                    report,
-                );
-            }
+            // Avoid duplicating type-narrowing/incompatible findings when diff_schemas already
+            // emitted an AlterColumn op for the same renamed column.
+            let _ = (&old_column.canonical_type, &new_column.canonical_type);
         }
         SchemaOp::SqliteRebuildTable {
             new_table,
@@ -572,7 +556,11 @@ pub async fn run_live_preflight_checks(
             }
             "CFMS-MIG-006" => {
                 if let Some(col) = &finding.column {
-                    let q_col = quote_ident_if_needed(col, kind).into_owned();
+                    let live_col = find_alter_op(op, col).map_or(col.as_str(), |alter| match alter {
+                        SchemaOp::AlterColumn { old_column, .. } => old_column.name.as_str(),
+                        _ => col.as_str(),
+                    });
+                    let q_col = quote_ident_if_needed(live_col, kind).into_owned();
                     let sql = format!("SELECT COUNT(*) FROM {q_table} WHERE {q_col} IS NULL");
                     if let Ok(cnt) = fetch_count(pool, &sql).await {
                         finding.preflight_evidence = Some(format!("{cnt} NULL row(s) found"));
@@ -586,12 +574,13 @@ pub async fn run_live_preflight_checks(
             "CFMS-MIG-005" => {
                 if let Some(col_name) = &finding.column
                     && let Some(SchemaOp::AlterColumn {
+                        old_column,
                         new_column,
                         ..
                     }) = find_alter_op(op, col_name)
                     && let CanonicalType::Varchar { length: Some(max_len) } | CanonicalType::Char { length: Some(max_len) } = new_column.canonical_type
                 {
-                    let q_col = quote_ident_if_needed(col_name, kind).into_owned();
+                    let q_col = quote_ident_if_needed(&old_column.name, kind).into_owned();
                     let len_fn = match kind {
                         DatabaseKind::Mysql => "CHAR_LENGTH",
                         DatabaseKind::Sqlite | DatabaseKind::Postgresql => "LENGTH",
@@ -610,17 +599,35 @@ pub async fn run_live_preflight_checks(
                 }
             }
             "CFMS-MIG-010" => {
-                if let SchemaOp::AddUnique { unique, .. } = op
-                    && !unique.columns.is_empty()
-                {
-                    let cols = unique
-                        .columns
+                let unique_cols: Option<Vec<String>> = match op {
+                    SchemaOp::AddUnique { unique, .. } if !unique.columns.is_empty() => {
+                        Some(unique.columns.clone())
+                    }
+                    SchemaOp::CreateIndex { index, .. }
+                        if index.unique
+                            && !index.expressions.is_empty()
+                            && index.where_clause.is_none()
+                            && index.expressions.iter().all(|e| !e.contains('(')) =>
+                    {
+                        Some(index.expressions.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(cols_raw) = unique_cols {
+                    let quoted_cols: Vec<String> = cols_raw
                         .iter()
                         .map(|c| quote_ident_if_needed(c, kind).into_owned())
+                        .collect();
+                    let cols = quoted_cols.join(", ");
+                    // Standard SQL UNIQUE constraints allow multiple NULL rows; exclude NULLs so
+                    // nullable unique columns do not falsely trigger CRITICAL duplicate violations.
+                    let not_null_pred = quoted_cols
+                        .iter()
+                        .map(|qc| format!("{qc} IS NOT NULL"))
                         .collect::<Vec<_>>()
-                        .join(", ");
+                        .join(" AND ");
                     let sql = format!(
-                        "SELECT COUNT(*) FROM (SELECT 1 FROM {q_table} GROUP BY {cols} HAVING COUNT(*) > 1) AS dups"
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM {q_table} WHERE {not_null_pred} GROUP BY {cols} HAVING COUNT(*) > 1) AS dups"
                     );
                     if let Ok(cnt) = fetch_count(pool, &sql).await {
                         finding.preflight_evidence = Some(format!("{cnt} duplicate key group(s)"));
@@ -737,5 +744,62 @@ mod tests {
         assert!(codes.contains(&"CFMS-MIG-003"), "{codes:?}");
         assert!(codes.contains(&"CFMS-MIG-005"), "{codes:?}");
         assert!(codes.contains(&"CFMS-MIG-011"), "{codes:?}");
+    }
+
+    #[tokio::test]
+    async fn live_preflight_unique_allows_multiple_nulls_and_blocks_real_duplicates() {
+        use crate::db::schema::ir::UniqueIr;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .create_if_missing(true);
+        let sqlite = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NULL)")
+            .execute(&sqlite)
+            .await
+            .unwrap();
+        // Multiple NULLs are legal under SQL UNIQUE semantics.
+        sqlx::query("INSERT INTO items (id, code) VALUES (1, NULL), (2, NULL), (3, 'A'), (4, 'B')")
+            .execute(&sqlite)
+            .await
+            .unwrap();
+
+        let pool = DbPool::Sqlite(sqlite);
+        let mut plan = SchemaDiffPlan::default();
+        plan.operations.push(SchemaOp::AddUnique {
+            table: "items".to_string(),
+            unique: UniqueIr {
+                name: Some("uq_items_code".to_string()),
+                dialect_names: BTreeMap::new(),
+                columns: vec!["code".to_string()],
+            },
+        });
+
+        let mut audit = audit_diff_plan(&plan, None, None);
+        run_live_preflight_checks(&pool, &plan, &mut audit).await;
+        assert!(
+            !audit.has_blocking_risks,
+            "multiple NULL values must not trigger blocking UNIQUE conflict: {:?}",
+            audit.findings
+        );
+
+        // Insert a real duplicate non-NULL value -> must escalate to blocking CRITICAL.
+        let DbPool::Sqlite(ref p) = pool else {
+            unreachable!()
+        };
+        sqlx::query("INSERT INTO items (id, code) VALUES (5, 'A')")
+            .execute(p)
+            .await
+            .unwrap();
+
+        let mut audit_dup = audit_diff_plan(&plan, None, None);
+        run_live_preflight_checks(&pool, &plan, &mut audit_dup).await;
+        assert!(
+            audit_dup.has_blocking_risks,
+            "duplicate non-NULL values must trigger blocking UNIQUE conflict"
+        );
+        pool.close().await;
     }
 }

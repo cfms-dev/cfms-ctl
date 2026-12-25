@@ -1,11 +1,26 @@
 //! Dual-mode output renderer (`Human` vs `Json`) and table formatting helpers.
 
+use std::time::Duration;
 use clap::ValueEnum;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use console::style;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
-use crate::core::error::CfmsError;
+use crate::core::error::{CfmsError, ErrorCode};
+
+#[derive(Serialize)]
+struct JsonOkEnvelope<'a, R: Serialize + ?Sized> {
+    status: &'static str,
+    data: &'a R,
+}
+
+#[derive(Serialize)]
+struct JsonErrorEnvelope {
+    status: &'static str,
+    code: ErrorCode,
+    message: String,
+}
 
 /// Output mode selected via `--output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
@@ -46,10 +61,10 @@ impl UiConsole {
         match self.format {
             OutputFormat::Human => report.render_human(self),
             OutputFormat::Json => {
-                let envelope = serde_json::json!({
-                    "status": "ok",
-                    "data": report,
-                });
+                let envelope = JsonOkEnvelope {
+                    status: "ok",
+                    data: report,
+                };
                 match serde_json::to_string_pretty(&envelope) {
                     Ok(json) => println!("{json}"),
                     Err(e) => eprintln!("Failed to serialize JSON report: {e}"),
@@ -71,11 +86,11 @@ impl UiConsole {
                 );
             }
             OutputFormat::Json => {
-                let envelope = serde_json::json!({
-                    "status": "error",
-                    "code": err.code(),
-                    "message": err.to_string(),
-                });
+                let envelope = JsonErrorEnvelope {
+                    status: "error",
+                    code: err.code(),
+                    message: err.to_string(),
+                };
                 match serde_json::to_string_pretty(&envelope) {
                     Ok(json) => println!("{json}"),
                     Err(e) => eprintln!("Failed to serialize JSON report: {e}"),
@@ -142,11 +157,51 @@ impl KeyValueTable {
         for (k, v) in &self.rows {
             table.add_row([
                 Cell::new(k).fg(Color::Cyan),
-                Cell::new(v).fg(Color::Green),
+                Cell::new(v).fg(value_cell_color(v)),
             ]);
         }
         println!("{table}");
     }
+}
+
+fn value_cell_color(value: &str) -> Color {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("FAILED")
+        || trimmed.starts_with("LOCKED")
+        || trimmed.starts_with("UNFINISHED")
+        || trimmed.eq_ignore_ascii_case("ERROR")
+        || trimmed.starts_with("ERROR:")
+    {
+        Color::Red
+    } else if trimmed == "false" || trimmed.starts_with("UPDATE AVAILABLE") {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+/// Create a progress bar (or spinner when `total` is `None`) that renders on `stderr` in
+/// `Human` mode and remains hidden in `Json` mode.
+#[must_use]
+pub(crate) fn create_progress_bar(
+    format: OutputFormat,
+    total: Option<u64>,
+    template: &str,
+    message: impl Into<String>,
+) -> ProgressBar {
+    let bar = match (format, total) {
+        (OutputFormat::Human, Some(len)) => ProgressBar::new(len),
+        (OutputFormat::Human, None) => ProgressBar::new_spinner(),
+        (OutputFormat::Json, _) => ProgressBar::with_draw_target(total, ProgressDrawTarget::hidden()),
+    };
+    if let Ok(style) = ProgressStyle::with_template(template) {
+        bar.set_style(style);
+    }
+    bar.set_message(message.into());
+    if format == OutputFormat::Human && total.is_none() {
+        bar.enable_steady_tick(Duration::from_millis(120));
+    }
+    bar
 }
 
 /// Create a pre-styled multi-column table with headers.

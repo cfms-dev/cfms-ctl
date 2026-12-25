@@ -1,4 +1,4 @@
-//! Amazon S3 and S3-compatible object storage backend (`aws-sdk-s3` + `rustls-ring`).
+//! Amazon S3 and S3-compatible object storage backend (`aws-sdk-s3` + `rustls-aws-lc`).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ struct S3Inner {
     warnings: std::sync::Mutex<Vec<String>>,
 }
 
-/// Asynchronous S3 storage backend built on `aws-sdk-s3` with `rustls-ring`.
+/// Asynchronous S3 storage backend built on `aws-sdk-s3` with `rustls-aws-lc`.
 #[derive(Debug, Clone)]
 pub struct S3Storage {
     inner: Arc<S3Inner>,
@@ -66,7 +66,7 @@ impl S3Storage {
         let http_client = aws_smithy_http_client::Builder::new()
             .pool_max_idle_per_host(cfg.max_pool_connections)
             .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
             ))
             .build_https();
 
@@ -136,7 +136,7 @@ impl S3Storage {
                     ));
                 };
 
-                let mut builder = aws_sdk_s3::config::Builder::from(&sdk_config)
+                let builder = aws_sdk_s3::config::Builder::from(&sdk_config)
                     .behavior_version(BehaviorVersion::latest())
                     .http_client(http_client)
                     .region(Region::new(resolved_region.clone()))
@@ -146,9 +146,6 @@ impl S3Storage {
                     .timeout_config(timeout_config)
                     .retry_config(retry_config);
 
-                if let Some(ref ep) = cfg.endpoint_url {
-                    builder = builder.endpoint_url(ep);
-                }
                 (builder.build(), resolved_region)
             };
 
@@ -425,6 +422,117 @@ impl S3Storage {
             }
         }
     }
+
+    async fn copy_within_multipart(
+        &self,
+        dst_key: &str,
+        copy_source: &str,
+        total_bytes: u64,
+        tracker: &RollbackTracker,
+    ) -> Result<u64> {
+        let part_bytes = u64::try_from(compute_part_size(Some(total_bytes))?).unwrap_or(512 * 1024 * 1024);
+        let resp = self
+            .inner
+            .client
+            .create_multipart_upload()
+            .bucket(&self.inner.bucket)
+            .key(dst_key)
+            .send()
+            .await
+            .map_err(|err| {
+                classify_s3_error(
+                    "CreateMultipartUpload",
+                    &self.inner.bucket,
+                    Some(dst_key),
+                    err,
+                )
+            })?;
+        let upload_id = resp
+            .upload_id()
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                CfmsError::Backup(format!(
+                    "S3 CreateMultipartUpload for '{dst_key}' returned no UploadId"
+                ))
+            })?;
+
+        tracker
+            .register_multipart(dst_key.to_string(), upload_id.clone())
+            .await;
+
+        let mut completed_parts = Vec::new();
+        let mut offset = 0u64;
+        let mut part_number = 1i32;
+        while offset < total_bytes {
+            let end = (offset + part_bytes - 1).min(total_bytes - 1);
+            let range = format!("bytes={offset}-{end}");
+            let part_res = self
+                .inner
+                .client
+                .upload_part_copy()
+                .bucket(&self.inner.bucket)
+                .key(dst_key)
+                .upload_id(&upload_id)
+                .part_number(part_number)
+                .copy_source(copy_source)
+                .copy_source_range(range)
+                .send()
+                .await;
+
+            match part_res {
+                Ok(out) => {
+                    let Some(e_tag) = out
+                        .copy_part_result()
+                        .and_then(|r| r.e_tag())
+                        .map(ToString::to_string)
+                    else {
+                        if self.abort_multipart_best_effort(dst_key, &upload_id).await.is_ok() {
+                            tracker.clear_multipart(dst_key).await;
+                        }
+                        return Err(CfmsError::Backup(format!(
+                            "S3 UploadPartCopy {part_number} for '{dst_key}' returned no ETag"
+                        )));
+                    };
+                    completed_parts.push(
+                        CompletedPart::builder()
+                            .part_number(part_number)
+                            .e_tag(e_tag)
+                            .build(),
+                    );
+                }
+                Err(err) => {
+                    if self.abort_multipart_best_effort(dst_key, &upload_id).await.is_ok() {
+                        tracker.clear_multipart(dst_key).await;
+                    }
+                    return Err(classify_s3_error(
+                        "UploadPartCopy",
+                        &self.inner.bucket,
+                        Some(dst_key),
+                        err,
+                    ));
+                }
+            }
+            offset = end + 1;
+            part_number += 1;
+        }
+
+        match self
+            .complete_multipart_no_overwrite(dst_key, &upload_id, completed_parts)
+            .await
+        {
+            Ok(()) => {
+                tracker.clear_multipart(dst_key).await;
+                tracker.record_written(dst_key.to_string()).await;
+                Ok(total_bytes)
+            }
+            Err(err) => {
+                if self.abort_multipart_best_effort(dst_key, &upload_id).await.is_ok() {
+                    tracker.clear_multipart(dst_key).await;
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl StorageBackend for S3Storage {
@@ -531,9 +639,9 @@ impl StorageBackend for S3Storage {
     fn check_paths_absent(&self, relative_paths: &[String]) -> BoxFuture<'_, Result<()>> {
         let storage = self.clone();
         let mut unique_paths = Vec::with_capacity(relative_paths.len());
-        let mut seen = HashSet::with_capacity(relative_paths.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(relative_paths.len());
         for path in relative_paths {
-            if seen.insert(path.clone()) {
+            if seen.insert(path.as_str()) {
                 unique_paths.push(path.clone());
             }
         }
@@ -630,6 +738,12 @@ impl StorageBackend for S3Storage {
                 .content_length()
                 .and_then(|n| u64::try_from(n).ok())
                 .unwrap_or(0);
+
+            if size_bytes > MAX_S3_PART_BYTES {
+                return storage
+                    .copy_within_multipart(valid_dst, &copy_source, size_bytes, tracker)
+                    .await;
+            }
 
             if !storage
                 .inner
@@ -1020,11 +1134,14 @@ impl StagedStorageWriter for S3StagedWriter {
                 if let Err(err) = self.spawn_part_upload(tail_bytes, tail_permits).await {
                     if let Some(ref mut mp) = self.multipart {
                         mp.in_flight.abort_all();
-                        let _ = self
+                        if self
                             .storage
                             .abort_multipart_best_effort(&self.key, &mp.upload_id)
-                            .await;
-                        self.tracker.clear_multipart(&self.key).await;
+                            .await
+                            .is_ok()
+                        {
+                            self.tracker.clear_multipart(&self.key).await;
+                        }
                     }
                     return Err(err);
                 }
@@ -1038,20 +1155,26 @@ impl StagedStorageWriter for S3StagedWriter {
                     Ok(Ok(part)) => mp.completed_parts.push(part),
                     Ok(Err(err)) => {
                         mp.in_flight.abort_all();
-                        let _ = self
+                        if self
                             .storage
                             .abort_multipart_best_effort(&self.key, &upload_id)
-                            .await;
-                        self.tracker.clear_multipart(&self.key).await;
+                            .await
+                            .is_ok()
+                        {
+                            self.tracker.clear_multipart(&self.key).await;
+                        }
                         return Err(err);
                     }
                     Err(join_err) => {
                         mp.in_flight.abort_all();
-                        let _ = self
+                        if self
                             .storage
                             .abort_multipart_best_effort(&self.key, &upload_id)
-                            .await;
-                        self.tracker.clear_multipart(&self.key).await;
+                            .await
+                            .is_ok()
+                        {
+                            self.tracker.clear_multipart(&self.key).await;
+                        }
                         return Err(CfmsError::Backup(format!(
                             "S3 UploadPart task panicked for '{}': {join_err}",
                             self.key
@@ -1075,11 +1198,14 @@ impl StagedStorageWriter for S3StagedWriter {
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = self
+                    if self
                         .storage
                         .abort_multipart_best_effort(&self.key, &upload_id)
-                        .await;
-                    self.tracker.clear_multipart(&self.key).await;
+                        .await
+                        .is_ok()
+                    {
+                        self.tracker.clear_multipart(&self.key).await;
+                    }
                     Err(err)
                 }
             }
@@ -1094,7 +1220,9 @@ impl StagedStorageWriter for S3StagedWriter {
                     .storage
                     .abort_multipart_best_effort(&self.key, &mp.upload_id)
                     .await;
-                self.tracker.clear_multipart(&self.key).await;
+                if res.is_ok() {
+                    self.tracker.clear_multipart(&self.key).await;
+                }
                 return res;
             }
             Ok(())
@@ -1126,6 +1254,13 @@ fn compute_part_size(size_hint: Option<u64>) -> Result<usize> {
     }
     let aligned_mib = min_for_limit.div_ceil(1024 * 1024) * (1024 * 1024);
     let chosen = aligned_mib.max(DEFAULT_S3_PART_BYTES as u64);
+    let max_budget_bytes = (MAX_GLOBAL_S3_BUFFER_PERMITS as u64) * 1024;
+    if chosen > max_budget_bytes {
+        return Err(CfmsError::Backup(format!(
+            "Object size {total_bytes} bytes requires {chosen}-byte S3 parts, exceeding the {} MiB in-flight buffer budget",
+            MAX_GLOBAL_S3_BUFFER_PERMITS / 1024
+        )));
+    }
     usize::try_from(chosen).map_err(|_| {
         CfmsError::Backup(format!(
             "Required S3 part size {chosen} exceeds platform pointer size"
@@ -1133,10 +1268,9 @@ fn compute_part_size(size_hint: Option<u64>) -> Result<usize> {
     })
 }
 
-/// Resolve `force_path_style` matching `botocore`'s S3 addressing semantics verified against
-/// `D:\projects\cfms_on_websocket`.
+/// Resolve `force_path_style` matching `botocore`'s S3 addressing semantics.
 #[must_use]
-pub(crate) fn resolve_force_path_style(
+fn resolve_force_path_style(
     style: S3AddressingStyle,
     endpoint_url: Option<&str>,
     bucket: &str,

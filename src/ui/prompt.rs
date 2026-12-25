@@ -17,6 +17,12 @@ pub fn confirm_or_abort(prompt: &str, yes: bool, format: OutputFormat) -> Result
                 .to_string(),
         ));
     }
+    if !console::Term::stderr().is_term() && !console::Term::stdout().is_term() {
+        return Err(CfmsError::InvalidArgument(
+            "Interactive confirmation requires a TTY; pass --yes to confirm non-interactively"
+                .to_string(),
+        ));
+    }
     let confirmed = Confirm::new()
         .with_prompt(prompt)
         .default(false)

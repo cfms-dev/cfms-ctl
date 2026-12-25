@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -107,7 +108,6 @@ pub(crate) enum VerifiedArchiveEvent {
         storage_path: String,
         size: u64,
     },
-    MissingInactiveFile,
     FileEntry(FileEntryPayload),
     IntegrityFooter(IntegrityFooter),
 }
@@ -161,7 +161,7 @@ type InnerRecordReader<R> =
 
 /// Streaming archive reader enforcing full cryptographic and structural consistency on every frame.
 pub(crate) struct VerifiedArchiveReader<R: Read> {
-    manifest: ManifestHeader,
+    manifest: Arc<ManifestHeader>,
     reader: Option<InnerRecordReader<R>>,
     slots: Vec<TableSlot>,
     slot_idx: usize,
@@ -193,7 +193,7 @@ impl VerifiedArchiveReader<BufReader<File>> {
     pub(crate) fn open_file(
         path: &Path,
         master_key: &Zeroizing<[u8; 32]>,
-    ) -> Result<(BackupHeaderReport, ManifestHeader, Self)> {
+    ) -> Result<(BackupHeaderReport, Arc<ManifestHeader>, Self)> {
         let file = File::open(path).map_err(|e| {
             CfmsError::Backup(format!("Unable to open backup '{}': {e}", path.display()))
         })?;
@@ -211,7 +211,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
         master_key: &Zeroizing<[u8; 32]>,
         path_display: &str,
         file_size: u64,
-    ) -> Result<(BackupHeaderReport, ManifestHeader, Self)> {
+    ) -> Result<(BackupHeaderReport, Arc<ManifestHeader>, Self)> {
         let (envelope, header_sha256) =
             read_envelope_and_hash(&mut source, path_display, file_size)?;
         let decrypt_reader =
@@ -263,9 +263,9 @@ impl<R: Read> VerifiedArchiveReader<R> {
             None
         };
 
-        let manifest_clone = manifest.clone();
+        let manifest = Arc::new(manifest);
         let verifier = Self {
-            manifest,
+            manifest: Arc::clone(&manifest),
             reader: Some(record_reader),
             slots,
             slot_idx: 0,
@@ -290,37 +290,42 @@ impl<R: Read> VerifiedArchiveReader<R> {
             missing_order: Vec::new(),
             saw_footer: false,
         };
-        Ok((envelope, manifest_clone, verifier))
+        Ok((envelope, manifest, verifier))
     }
 
     /// Read and fully verify the next sequential event (`Ok(None)` at authenticated EOF).
     pub(crate) fn next_event(&mut self) -> Result<Option<VerifiedArchiveEvent>> {
-        let Some(ref mut reader) = self.reader else {
-            return Ok(None);
-        };
-        let Some(record) = reader.next_record()? else {
-            if !self.saw_footer {
-                return Err(CfmsError::ArchiveIntegrity(
-                    "Backup stream ended without integrity footer".to_string(),
-                ));
-            }
-            let record_reader = self.reader.take().unwrap();
-            finalize_decrypted_stream(record_reader)?;
-            return Ok(None);
-        };
+        loop {
+            let Some(ref mut reader) = self.reader else {
+                return Ok(None);
+            };
+            let Some(record) = reader.next_record()? else {
+                if !self.saw_footer {
+                    return Err(CfmsError::ArchiveIntegrity(
+                        "Backup stream ended without integrity footer".to_string(),
+                    ));
+                }
+                let record_reader = self.reader.take().unwrap();
+                finalize_decrypted_stream(record_reader)?;
+                return Ok(None);
+            };
 
-        match record {
-            StreamRecord::TableStart(p) => self.on_table_start(p.table_name),
-            StreamRecord::TableRowBatch(p) => self.on_table_batch(p.table_name, p.rows),
-            StreamRecord::TableEnd(p) => self.on_table_end(p),
-            StreamRecord::BlobStart(p) => self.on_blob_start(p.blob_id, p.storage_path),
-            StreamRecord::BlobChunk { blob_id, data } => self.on_blob_chunk(blob_id, data),
-            StreamRecord::BlobEnd(p) => self.on_blob_end(p),
-            StreamRecord::MissingInactiveFile(p) => self.on_missing_inactive(p),
-            StreamRecord::FileEntry(p) => self.on_file_entry(p),
-            StreamRecord::IntegrityFooter(footer) => self.on_integrity_footer(footer),
+            let event = match record {
+                StreamRecord::TableStart(p) => self.on_table_start(p.table_name)?,
+                StreamRecord::TableRowBatch(p) => self.on_table_batch(p.table_name, p.rows)?,
+                StreamRecord::TableEnd(p) => self.on_table_end(p)?,
+                StreamRecord::BlobStart(p) => self.on_blob_start(p.blob_id, p.storage_path)?,
+                StreamRecord::BlobChunk { blob_id, data } => self.on_blob_chunk(blob_id, data)?,
+                StreamRecord::BlobEnd(p) => self.on_blob_end(p)?,
+                StreamRecord::MissingInactiveFile(p) => {
+                    self.on_missing_inactive(p)?;
+                    continue;
+                }
+                StreamRecord::FileEntry(p) => self.on_file_entry(p)?,
+                StreamRecord::IntegrityFooter(footer) => self.on_integrity_footer(footer)?,
+            };
+            return Ok(Some(event));
         }
-        .map(Some)
     }
 
     fn on_table_start(&mut self, table_name: String) -> Result<VerifiedArchiveEvent> {
@@ -681,10 +686,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
         })
     }
 
-    fn on_missing_inactive(
-        &mut self,
-        missing: MissingInactiveFilePayload,
-    ) -> Result<VerifiedArchiveEvent> {
+    fn on_missing_inactive(&mut self, missing: MissingInactiveFilePayload) -> Result<()> {
         self.ensure_tables_complete("MissingInactiveFile")?;
         if self.active_blob.is_some() {
             return Err(CfmsError::ArchiveIntegrity(
@@ -717,7 +719,7 @@ impl<R: Read> VerifiedArchiveReader<R> {
             )));
         }
         self.missing_order.push(missing);
-        Ok(VerifiedArchiveEvent::MissingInactiveFile)
+        Ok(())
     }
 
     fn on_file_entry(&mut self, entry: FileEntryPayload) -> Result<VerifiedArchiveEvent> {
@@ -810,72 +812,82 @@ impl<R: Read> VerifiedArchiveReader<R> {
 /// Execute `cfms-ctl backup verify`.
 pub async fn run_verify(ctx: &AppContext, args: BackupVerifyArgs) -> Result<()> {
     let master_key = read_key_from_args(args.key.as_deref(), args.key_file.as_deref())?;
-    let (envelope, manifest, mut archive) =
-        VerifiedArchiveReader::open_file(&args.backup_path, &master_key)?;
+    let backup_path = args.backup_path;
+    let output_format = ctx.ui.format();
 
-    let pb = backup_progress_bar(ctx.ui.format(), manifest.table_order.len() as u64);
-    let mut verified_tables = BTreeMap::new();
-    let mut total_rows = 0u64;
-    let mut blob_bytes = 0u64;
-    let mut final_footer: Option<IntegrityFooter> = None;
+    let report = tokio::task::spawn_blocking(move || -> Result<BackupVerifyReport> {
+        let (envelope, manifest, mut archive) =
+            VerifiedArchiveReader::open_file(&backup_path, &master_key)?;
 
-    while let Some(event) = archive.next_event()? {
-        match event {
-            VerifiedArchiveEvent::TableStart { table_name } => {
-                pb.set_message(format!("Verifying table '{table_name}'"));
-            }
-            VerifiedArchiveEvent::TableBatch { .. } => {}
-            VerifiedArchiveEvent::TableEnd {
-                table_name,
-                row_count,
-                canonical_sha256,
-            } => {
-                total_rows += row_count;
-                verified_tables.insert(
+        let pb = backup_progress_bar(output_format, manifest.table_order.len() as u64);
+        let mut verified_tables = BTreeMap::new();
+        let mut total_rows = 0u64;
+        let mut blob_bytes = 0u64;
+        let mut final_footer: Option<IntegrityFooter> = None;
+
+        while let Some(event) = archive.next_event()? {
+            match event {
+                VerifiedArchiveEvent::TableStart { table_name } => {
+                    pb.set_message(format!("Verifying table '{table_name}'"));
+                }
+                VerifiedArchiveEvent::TableBatch { .. } => {}
+                VerifiedArchiveEvent::TableEnd {
                     table_name,
-                    TableDigestSummary {
-                        rows: row_count,
-                        sha256: canonical_sha256,
-                    },
-                );
-                pb.inc(1);
-            }
-            VerifiedArchiveEvent::BlobStart { storage_path, .. } => {
-                pb.set_message(format!("Verifying blob '{storage_path}'"));
-            }
-            VerifiedArchiveEvent::BlobChunk { .. } => {}
-            VerifiedArchiveEvent::BlobEnd { size, .. } => {
-                blob_bytes += size;
-            }
-            VerifiedArchiveEvent::MissingInactiveFile | VerifiedArchiveEvent::FileEntry(_) => {}
-            VerifiedArchiveEvent::IntegrityFooter(footer) => {
-                final_footer = Some(footer);
+                    row_count,
+                    canonical_sha256,
+                } => {
+                    total_rows += row_count;
+                    verified_tables.insert(
+                        table_name,
+                        TableDigestSummary {
+                            rows: row_count,
+                            sha256: canonical_sha256,
+                        },
+                    );
+                    pb.inc(1);
+                }
+                VerifiedArchiveEvent::BlobStart { storage_path, .. } => {
+                    pb.set_message(format!("Verifying blob '{storage_path}'"));
+                }
+                VerifiedArchiveEvent::BlobChunk { .. } => {}
+                VerifiedArchiveEvent::BlobEnd { size, .. } => {
+                    blob_bytes += size;
+                }
+                VerifiedArchiveEvent::FileEntry(_) => {}
+                VerifiedArchiveEvent::IntegrityFooter(footer) => {
+                    final_footer = Some(footer);
+                }
             }
         }
-    }
-    pb.finish_and_clear();
+        pb.finish_and_clear();
+        drop(archive);
 
-    let footer = final_footer.ok_or_else(|| {
-        CfmsError::ArchiveIntegrity("Archive verification completed without footer".to_string())
-    })?;
+        let footer = final_footer.ok_or_else(|| {
+            CfmsError::ArchiveIntegrity("Archive verification completed without footer".to_string())
+        })?;
+        let manifest = Arc::try_unwrap(manifest).unwrap_or_else(|arc| (*arc).clone());
 
-    let report = BackupVerifyReport {
-        archive_path: envelope.path,
-        file_size: envelope.file_size,
-        format_version: manifest.version,
-        created_at: manifest.created_at,
-        server_version: manifest.server_version,
-        schema_revision: manifest.schema_revision,
-        components: manifest.components,
-        table_count: verified_tables.len(),
-        total_rows,
-        file_entries: footer.files.len(),
-        unique_blobs: footer.blobs.len(),
-        blob_bytes,
-        missing_inactive_files: footer.missing_inactive_files.len(),
-        warnings: footer.warnings,
-        tables: verified_tables,
-    };
+        Ok(BackupVerifyReport {
+            archive_path: envelope.path,
+            file_size: envelope.file_size,
+            format_version: manifest.version,
+            created_at: manifest.created_at,
+            server_version: manifest.server_version,
+            schema_revision: manifest.schema_revision,
+            components: manifest.components,
+            table_count: verified_tables.len(),
+            total_rows,
+            file_entries: footer.files.len(),
+            unique_blobs: footer.blobs.len(),
+            blob_bytes,
+            missing_inactive_files: footer.missing_inactive_files.len(),
+            warnings: footer.warnings,
+            tables: verified_tables,
+        })
+    })
+    .await
+    .map_err(|e| CfmsError::Backup(format!("Backup verification task failed: {e}")))??;
+
     ctx.ui.render(&report);
     Ok(())
 }

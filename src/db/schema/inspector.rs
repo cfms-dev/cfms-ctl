@@ -68,6 +68,16 @@ impl SchemaInspector {
         pool: &DbPool,
         expected: &SchemaIr,
     ) -> Result<SchemaDriftReport> {
+        let (report, _) = Self::inspect_against_ir_with_live(pool, expected).await?;
+        Ok(report)
+    }
+
+    /// Inspect the live database against `expected` and return the introspected live [`SchemaIr`]
+    /// when non-empty so callers like `plan_hybrid_upgrade` avoid double introspection.
+    pub(crate) async fn inspect_against_ir_with_live(
+        pool: &DbPool,
+        expected: &SchemaIr,
+    ) -> Result<(SchemaDriftReport, Option<SchemaIr>)> {
         let live_tables = pool.list_tables().await?;
         let current_revision = pool.current_revision().await?;
 
@@ -103,6 +113,7 @@ impl SchemaInspector {
         let mut column_mismatches = Vec::new();
         let mut constraint_mismatches = Vec::new();
         let mut index_mismatches = Vec::new();
+        let mut live_ir_out = None;
 
         if !is_empty_database {
             let ownership_hints: BTreeMap<String, TableOwnership> = expected
@@ -140,26 +151,30 @@ impl SchemaInspector {
                     &mut index_mismatches,
                 );
             }
+            live_ir_out = Some(live_ir);
         }
 
         let healthy = revision_matches && missing_tables.is_empty() && column_mismatches.is_empty();
 
-        Ok(SchemaDriftReport {
-            dialect: pool.kind(),
-            current_revision,
-            expected_revision,
-            revision_matches,
-            present_core_tables,
-            expected_core_tables: expected_core_set.len(),
-            missing_tables,
-            extra_tables,
-            is_empty_database,
-            healthy,
-            known_extension_tables: known_ext_set.into_iter().collect(),
-            column_mismatches,
-            constraint_mismatches,
-            index_mismatches,
-        })
+        Ok((
+            SchemaDriftReport {
+                dialect: pool.kind(),
+                current_revision,
+                expected_revision,
+                revision_matches,
+                present_core_tables,
+                expected_core_tables: expected_core_set.len(),
+                missing_tables,
+                extra_tables,
+                is_empty_database,
+                healthy,
+                known_extension_tables: known_ext_set.into_iter().collect(),
+                column_mismatches,
+                constraint_mismatches,
+                index_mismatches,
+            },
+            live_ir_out,
+        ))
     }
 }
 

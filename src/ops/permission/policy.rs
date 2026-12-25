@@ -1,20 +1,20 @@
 //! Retention policy loading, CLI override resolution, and authoritative database UTC clock
 //! for `cfms-ctl permission purge-expired`.
 
-use serde_json::Value;
-
 use crate::cli::permission::PermissionPurgeExpiredArgs;
 use crate::core::error::{CfmsError, Result};
+use crate::core::time::format_unix_utc;
 use crate::db::backend::DbPool;
 use crate::db::options::list_options;
-use crate::ops::audit::filter::{format_unix_utc, parse_iso8601_timestamp};
+use crate::db::query::parse_positive_u64_option;
+use crate::ops::audit::filter::parse_iso8601_timestamp;
 use crate::ops::audit::policy::SECONDS_PER_DAY;
 
-pub const PERMISSION_RETENTION_NAMESPACE: &str = "identity.permission_retention";
-pub const DEFAULT_RETENTION_DAYS: u64 = 30;
-pub const DEFAULT_BATCH_SIZE: usize = 500;
-pub const MAX_RETENTION_DAYS: u64 = 36_500;
-pub const MAX_BATCH_SIZE: usize = 100_000;
+const PERMISSION_RETENTION_NAMESPACE: &str = "identity.permission_retention";
+const DEFAULT_RETENTION_DAYS: u64 = 30;
+const DEFAULT_BATCH_SIZE: usize = 500;
+const MAX_RETENTION_DAYS: u64 = 36_500;
+const MAX_BATCH_SIZE: usize = 100_000;
 
 /// Retention policy values stored in `options` under `identity.permission_retention`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,7 @@ impl CutoffSource {
 /// Resolved purge execution parameters derived from CLI overrides, DB options, and DB clock.
 #[derive(Debug, Clone)]
 pub struct ResolvedPurgeConfig {
+    #[cfg(test)]
     pub db_now: f64,
     pub cutoff_timestamp: f64,
     pub cutoff_utc: String,
@@ -163,6 +164,7 @@ pub async fn resolve_purge_config(
     };
 
     Ok(ResolvedPurgeConfig {
+        #[cfg(test)]
         db_now,
         cutoff_timestamp,
         cutoff_utc,
@@ -183,7 +185,11 @@ async fn load_db_policy(
     for rec in records {
         match rec.option_key.as_str() {
             "retention_days" if validate_retention => {
-                let days = parse_positive_u64_option("retention_days", &rec.value)?;
+                let days = parse_positive_u64_option(
+                    &rec.value,
+                    PERMISSION_RETENTION_NAMESPACE,
+                    "retention_days",
+                )?;
                 if days > MAX_RETENTION_DAYS {
                     return Err(CfmsError::Config(format!(
                         "Invalid {PERMISSION_RETENTION_NAMESPACE}.retention_days: {days} exceeds maximum {MAX_RETENTION_DAYS}"
@@ -192,7 +198,11 @@ async fn load_db_policy(
                 policy.retention_days = days;
             }
             "batch_size" if validate_batch => {
-                let batch = parse_positive_u64_option("batch_size", &rec.value)?;
+                let batch = parse_positive_u64_option(
+                    &rec.value,
+                    PERMISSION_RETENTION_NAMESPACE,
+                    "batch_size",
+                )?;
                 let batch_usize = usize::try_from(batch).map_err(|_| {
                     CfmsError::Config(format!(
                         "Invalid {PERMISSION_RETENTION_NAMESPACE}.batch_size: value {batch} out of range"
@@ -210,25 +220,6 @@ async fn load_db_policy(
     }
 
     Ok(policy)
-}
-
-fn parse_positive_u64_option(key: &str, value: &Value) -> Result<u64> {
-    let parsed = match value {
-        Value::Number(num) => num.as_u64(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        CfmsError::Config(format!(
-            "Invalid {PERMISSION_RETENTION_NAMESPACE}.{key}: expected positive integer, got {value}"
-        ))
-    })?;
-
-    if parsed == 0 || i64::try_from(parsed).is_err() {
-        return Err(CfmsError::Config(format!(
-            "Invalid {PERMISSION_RETENTION_NAMESPACE}.{key}: must be a positive integer >= 1 (got {parsed})"
-        )));
-    }
-    Ok(parsed)
 }
 
 #[cfg(test)]

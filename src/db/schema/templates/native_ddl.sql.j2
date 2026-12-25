@@ -19,8 +19,8 @@
 {% for comment in block.risk_comments %}-- {{ comment }}
 {% endfor %}{% for stmt in block.statements %}{{ stmt }};
 {% endfor %}{% endfor %}
-{% if wrap_in_transaction %}COMMIT;
+{% if set_alembic_version_sql %}{{ set_alembic_version_sql }};
+{% endif %}{% if wrap_in_transaction %}COMMIT;
 {% endif %}{% if needs_sqlite_fk_toggle %}PRAGMA foreign_keys = ON;
 PRAGMA foreign_key_check;
-{% endif %}{% if set_alembic_version_sql %}{{ set_alembic_version_sql }};
 {% endif %}

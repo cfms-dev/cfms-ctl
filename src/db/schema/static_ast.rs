@@ -14,7 +14,9 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::parse_module;
 
-use crate::core::error::{CfmsError, Result};
+#[cfg(test)]
+use crate::core::error::CfmsError;
+use crate::core::error::Result;
 use crate::core::paths::WorkspacePaths;
 use crate::db::schema::ir::{
     CanonicalType, CheckIr, ColumnIr, ComputedColumnIr, ConfidenceLevel, ExtractionSource,
@@ -155,7 +157,8 @@ impl AlembicDirectoryAnalysis {
 }
 
 /// Validate that `source` parses cleanly as Python (supporting Python 3.15 syntax via Ruff).
-pub fn parse_python_syntax_check(source: &str) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn parse_python_syntax_check(source: &str) -> Result<()> {
     parse_module(source)
         .map(|_| ())
         .map_err(|e| CfmsError::Database(format!("Python syntax validation failed: {e}")))
@@ -875,16 +878,19 @@ fn build_table_from_chain(
                         continue;
                     };
                     if attr_name == "__table_args__" {
-                        parse_table_args(
+                        let mut builder = TableBuilder {
                             table_name,
-                            &a.value,
                             env,
-                            &mut uniques,
-                            &mut checks,
-                            &mut indexes,
-                            &mut foreign_keys,
-                            &mut table_comment,
-                        );
+                            custom_types,
+                            pk_cols: &mut pk_cols,
+                            foreign_keys: &mut foreign_keys,
+                            uniques: &mut uniques,
+                            checks: &mut checks,
+                            indexes: &mut indexes,
+                            table_comment: &mut table_comment,
+                            warnings,
+                        };
+                        parse_table_args(&a.value, &mut builder);
                         continue;
                     }
                     if attr_name.starts_with("__") {
@@ -892,20 +898,19 @@ fn build_table_from_chain(
                     }
                     if let Some(call) = unwrap_column_call(&a.value) {
                         let ordinal = raw_cols.len();
-                        let col = parse_column_call(
-                            attr_name,
-                            ordinal,
-                            None,
-                            Some(call),
+                        let mut builder = TableBuilder {
                             table_name,
                             env,
                             custom_types,
-                            &mut pk_cols,
-                            &mut foreign_keys,
-                            &mut uniques,
-                            &mut indexes,
+                            pk_cols: &mut pk_cols,
+                            foreign_keys: &mut foreign_keys,
+                            uniques: &mut uniques,
+                            checks: &mut checks,
+                            indexes: &mut indexes,
+                            table_comment: &mut table_comment,
                             warnings,
-                        );
+                        };
+                        let col = parse_column_call(attr_name, ordinal, None, Some(call), &mut builder);
                         insert_or_override_col(&mut raw_cols, &mut col_positions, col);
                     }
                 }
@@ -915,16 +920,19 @@ fn build_table_from_chain(
                     };
                     if attr_name == "__table_args__" {
                         if let Some(v) = &a.value {
-                            parse_table_args(
+                            let mut builder = TableBuilder {
                                 table_name,
-                                v,
                                 env,
-                                &mut uniques,
-                                &mut checks,
-                                &mut indexes,
-                                &mut foreign_keys,
-                                &mut table_comment,
-                            );
+                                custom_types,
+                                pk_cols: &mut pk_cols,
+                                foreign_keys: &mut foreign_keys,
+                                uniques: &mut uniques,
+                                checks: &mut checks,
+                                indexes: &mut indexes,
+                                table_comment: &mut table_comment,
+                                warnings,
+                            };
+                            parse_table_args(v, &mut builder);
                         }
                         continue;
                     }
@@ -940,19 +948,24 @@ fn build_table_from_chain(
                         continue;
                     }
                     let ordinal = raw_cols.len();
+                    let mut builder = TableBuilder {
+                        table_name,
+                        env,
+                        custom_types,
+                        pk_cols: &mut pk_cols,
+                        foreign_keys: &mut foreign_keys,
+                        uniques: &mut uniques,
+                        checks: &mut checks,
+                        indexes: &mut indexes,
+                        table_comment: &mut table_comment,
+                        warnings,
+                    };
                     let mut col = parse_column_call(
                         attr_name,
                         ordinal,
                         ann_type,
                         call_opt,
-                        table_name,
-                        env,
-                        custom_types,
-                        &mut pk_cols,
-                        &mut foreign_keys,
-                        &mut uniques,
-                        &mut indexes,
-                        warnings,
+                        &mut builder,
                     );
                     if col.nullable.is_none() {
                         col.nullable = Some(ann_nullable);
@@ -1085,21 +1098,37 @@ fn unwrap_column_call(expr: &Expr) -> Option<&ast::ExprCall> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TableBuilder<'a> {
+    table_name: &'a str,
+    env: &'a HashMap<String, StaticScalar>,
+    custom_types: &'a HashMap<String, CanonicalType>,
+    pk_cols: &'a mut Vec<String>,
+    foreign_keys: &'a mut Vec<ForeignKeyIr>,
+    uniques: &'a mut Vec<UniqueIr>,
+    checks: &'a mut Vec<CheckIr>,
+    indexes: &'a mut Vec<IndexIr>,
+    table_comment: &'a mut Option<String>,
+    warnings: &'a mut Vec<String>,
+}
+
 fn parse_column_call(
     attr_name: &str,
     ordinal: usize,
     annotated_type: Option<CanonicalType>,
     call_opt: Option<&ast::ExprCall>,
-    table_name: &str,
-    env: &HashMap<String, StaticScalar>,
-    custom_types: &HashMap<String, CanonicalType>,
-    pk_cols: &mut Vec<String>,
-    foreign_keys: &mut Vec<ForeignKeyIr>,
-    uniques: &mut Vec<UniqueIr>,
-    indexes: &mut Vec<IndexIr>,
-    warnings: &mut Vec<String>,
+    builder: &mut TableBuilder<'_>,
 ) -> RawColumn {
+    let TableBuilder {
+        table_name,
+        env,
+        custom_types,
+        pk_cols,
+        foreign_keys,
+        uniques,
+        indexes,
+        warnings,
+        ..
+    } = builder;
     let mut col_name = attr_name.to_string();
     let mut explicit_type: Option<CanonicalType> = None;
     let mut fk_ref: Option<(String, String)> = None;
@@ -1499,17 +1528,17 @@ fn parse_default_text(raw: &str) -> Option<ServerDefaultIr> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_table_args(
-    table_name: &str,
-    expr: &Expr,
-    env: &HashMap<String, StaticScalar>,
-    uniques: &mut Vec<UniqueIr>,
-    checks: &mut Vec<CheckIr>,
-    indexes: &mut Vec<IndexIr>,
-    foreign_keys: &mut Vec<ForeignKeyIr>,
-    table_comment: &mut Option<String>,
-) {
+fn parse_table_args(expr: &Expr, builder: &mut TableBuilder<'_>) {
+    let TableBuilder {
+        table_name,
+        env,
+        uniques,
+        checks,
+        indexes,
+        foreign_keys,
+        table_comment,
+        ..
+    } = builder;
     let items: &[Expr] = match expr {
         Expr::Tuple(t) => &t.elts,
         Expr::List(l) => &l.elts,
@@ -1518,7 +1547,7 @@ fn parse_table_args(
                 if let Some(k) = item.key.as_ref().and_then(eval_string_expr)
                     && k == "comment"
                 {
-                    *table_comment = eval_string_expr(&item.value);
+                    **table_comment = eval_string_expr(&item.value);
                 }
             }
             return;
@@ -1532,7 +1561,7 @@ fn parse_table_args(
                 if let Some(k) = entry.key.as_ref().and_then(eval_string_expr)
                     && k == "comment"
                 {
-                    *table_comment = eval_string_expr(&entry.value);
+                    **table_comment = eval_string_expr(&entry.value);
                 }
             }
             continue;

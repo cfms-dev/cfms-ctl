@@ -90,11 +90,8 @@ pub fn plan_enable(
 
     // Traverse both newly requested targets and existing enabled entries so dependencies,
     // version constraints, cycles, and compatibility are verified for the entire active set.
-    let mut visited = BTreeSet::new();
+    let mut dfs_state = DfsState::default();
     let mut dfs_target_postorder = Vec::new();
-    let mut active_closure = BTreeSet::new();
-    let mut visit_state: HashMap<String, DfsMark> = HashMap::new();
-    let mut dfs_stack: Vec<String> = Vec::new();
 
     for root in &previous_enabled {
         resolve_dependency_dfs(
@@ -103,10 +100,7 @@ pub fn plan_enable(
             &server,
             &prev_set,
             false,
-            &mut visit_state,
-            &mut dfs_stack,
-            &mut visited,
-            &mut active_closure,
+            &mut dfs_state,
             None,
         )?;
     }
@@ -117,13 +111,12 @@ pub fn plan_enable(
             &server,
             &prev_set,
             true,
-            &mut visit_state,
-            &mut dfs_stack,
-            &mut visited,
-            &mut active_closure,
+            &mut dfs_state,
             Some(&mut dfs_target_postorder),
         )?;
     }
+    let active_closure = dfs_state.active_closure;
+    let visited = dfs_state.visited;
 
     let mut warnings = Vec::new();
     check_scoped_staging_markers(
@@ -572,10 +565,7 @@ pub fn plan_upgrade(
 
     if was_enabled {
         let mut closure_targets = Vec::new();
-        let mut visited = BTreeSet::new();
-        let mut active_closure = BTreeSet::new();
-        let mut visit_state: HashMap<String, DfsMark> = HashMap::new();
-        let mut dfs_stack = Vec::new();
+        let mut dfs_state = DfsState::default();
 
         resolve_dependency_dfs(
             id,
@@ -583,10 +573,7 @@ pub fn plan_upgrade(
             &server_version,
             &prev_set,
             true,
-            &mut visit_state,
-            &mut dfs_stack,
-            &mut visited,
-            &mut active_closure,
+            &mut dfs_state,
             Some(&mut closure_targets),
         )?;
 
@@ -1164,23 +1151,27 @@ fn check_extension_server_compat(
     .map_err(|reason| CfmsError::Extension(format!("Extension '{}' {reason}", ext.identifier)))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct DfsState {
+    visit_state: HashMap<String, DfsMark>,
+    dfs_stack: Vec<String>,
+    visited: BTreeSet<String>,
+    active_closure: BTreeSet<String>,
+}
+
 fn resolve_dependency_dfs(
     id: &str,
     catalog: &ExtensionCatalog,
     server: &DetectedServerVersion,
     prev_set: &BTreeSet<String>,
     record_target_postorder: bool,
-    visit_state: &mut HashMap<String, DfsMark>,
-    dfs_stack: &mut Vec<String>,
-    visited: &mut BTreeSet<String>,
-    active_closure: &mut BTreeSet<String>,
+    state: &mut DfsState,
     mut target_postorder: Option<&mut Vec<String>>,
 ) -> Result<()> {
-    match visit_state.get(id).copied() {
+    match state.visit_state.get(id).copied() {
         Some(DfsMark::Visited) => {
-            if record_target_postorder && !visited.contains(id) {
-                visited.insert(id.to_string());
+            if record_target_postorder && !state.visited.contains(id) {
+                state.visited.insert(id.to_string());
                 if let Some(out) = target_postorder.as_deref_mut() {
                     out.push(id.to_string());
                 }
@@ -1188,8 +1179,11 @@ fn resolve_dependency_dfs(
             return Ok(());
         }
         Some(DfsMark::Visiting) => {
-            let start = dfs_stack.iter().position(|n| n == id).unwrap_or(0);
-            let mut chain: Vec<&str> = dfs_stack[start..].iter().map(String::as_str).collect();
+            let start = state.dfs_stack.iter().position(|n| n == id).unwrap_or(0);
+            let mut chain: Vec<&str> = state.dfs_stack[start..]
+                .iter()
+                .map(String::as_str)
+                .collect();
             chain.push(id);
             return Err(CfmsError::Extension(format!(
                 "Cyclic extension dependency detected: {}",
@@ -1209,9 +1203,9 @@ fn resolve_dependency_dfs(
     let ext = ensure_usable_extension(catalog, id, context_note.as_deref())?;
     check_extension_server_compat(ext, server)?;
 
-    visit_state.insert(id.to_string(), DfsMark::Visiting);
-    dfs_stack.push(id.to_string());
-    active_closure.insert(id.to_string());
+    state.visit_state.insert(id.to_string(), DfsMark::Visiting);
+    state.dfs_stack.push(id.to_string());
+    state.active_closure.insert(id.to_string());
 
     for (dep_id, parsed_dep) in &ext.dependencies {
         let missing_context = format!("required by '{id}'");
@@ -1237,17 +1231,15 @@ fn resolve_dependency_dfs(
             server,
             prev_set,
             record_target_postorder,
-            visit_state,
-            dfs_stack,
-            visited,
-            active_closure,
+            state,
             target_postorder.as_deref_mut(),
         )?;
     }
 
-    dfs_stack.pop();
-    visit_state.insert(id.to_string(), DfsMark::Visited);
-    if record_target_postorder && visited.insert(id.to_string())
+    state.dfs_stack.pop();
+    state.visit_state.insert(id.to_string(), DfsMark::Visited);
+    if record_target_postorder
+        && state.visited.insert(id.to_string())
         && let Some(out) = target_postorder
     {
         out.push(id.to_string());
@@ -1302,7 +1294,7 @@ fn topo_sort_preserving_priority(
     ordered
 }
 
-pub(crate) fn check_scoped_staging_markers(
+fn check_scoped_staging_markers(
     markers: &[StagingMarker],
     affected_ids: &BTreeSet<String>,
     direct_targets: &BTreeSet<String>,

@@ -4,18 +4,18 @@
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{MySql, Postgres, Row, Sqlite, Transaction};
 use crate::core::error::{CfmsError, Result};
+use crate::core::time::now_unix_seconds;
 use crate::db::backend::DbPool;
 
 /// Check whether a raw token string is a canonical base-10 integer (supports arbitrary precision).
 #[must_use]
-pub fn is_canonical_int_str(raw: &str) -> bool {
+fn is_canonical_int_str(raw: &str) -> bool {
     if raw == "0" {
         return true;
     }
@@ -31,7 +31,7 @@ pub fn is_canonical_int_str(raw: &str) -> bool {
 }
 
 /// Format a finite `f64` into CFMS's canonical float representation.
-pub fn format_canonical_float(f: f64) -> Result<String> {
+fn format_canonical_float(f: f64) -> Result<String> {
     if !f.is_finite() {
         return Err(CfmsError::Config(
             "Option float value must be finite".to_string(),
@@ -137,7 +137,7 @@ pub struct OptionUpdateInput {
 }
 
 /// Validate a namespace string against CFMS `OptionNamespace` constraints (`1..=111` chars).
-pub fn validate_option_namespace(namespace: &str) -> Result<()> {
+fn validate_option_namespace(namespace: &str) -> Result<()> {
     let char_len = namespace.chars().count();
     if !(1..=111).contains(&char_len) || !NAMESPACE_RE.is_match(namespace) {
         return Err(CfmsError::InvalidArgument(format!(
@@ -148,7 +148,7 @@ pub fn validate_option_namespace(namespace: &str) -> Result<()> {
 }
 
 /// Validate an owner identifier against CFMS `OptionOwner` constraints (`1..=255` chars).
-pub fn validate_option_owner(owner: &str) -> Result<()> {
+fn validate_option_owner(owner: &str) -> Result<()> {
     let char_len = owner.chars().count();
     if !(1..=255).contains(&char_len) || !OWNER_RE.is_match(owner) {
         return Err(CfmsError::InvalidArgument(format!(
@@ -236,7 +236,7 @@ pub fn encode_option_value(value: &Value) -> Result<(OptionValueType, String)> {
 }
 
 /// Decode a stored `(value_type, option_value)` pair without exposing raw invalid content in errors.
-pub fn decode_option_value(value_type: &str, option_value: &str) -> Result<Value> {
+fn decode_option_value(value_type: &str, option_value: &str) -> Result<Value> {
     let err = || {
         CfmsError::Config(format!(
             "Invalid stored option value for type '{value_type}'"
@@ -549,9 +549,7 @@ fn prepare_namespace_mutation(
 }
 
 fn unix_timestamp_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+    now_unix_seconds()
 }
 
 fn generate_audit_id() -> String {
@@ -1062,134 +1060,75 @@ async fn execute_write_tx_postgres(
     Ok(out)
 }
 
+fn decode_raw_option_row<'r, R>(row: &'r R) -> RawOptionRow
+where
+    R: Row,
+    usize: sqlx::ColumnIndex<R>,
+    String: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    i32: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    i64: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    f64: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+{
+    RawOptionRow {
+        namespace: row.get(0),
+        owner: row.get(1),
+        option_key: row.get(2),
+        schema_version: row.get(3),
+        revision: row.get(4),
+        value_type: row.get(5),
+        option_value: row.get(6),
+        updated_at: row.get(7),
+    }
+}
+
 async fn fetch_option_rows(
     pool: &DbPool,
     namespace: Option<&str>,
 ) -> Result<Vec<RawOptionRow>> {
+    const SELECT_ALL: &str = "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options ORDER BY namespace, option_key";
+    const SELECT_BY_NS_QM: &str = "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? ORDER BY namespace, option_key";
+    const SELECT_BY_NS_PG: &str = "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = $1 ORDER BY namespace, option_key";
+
     match (pool, namespace) {
-        (DbPool::Sqlite(p), None) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options ORDER BY namespace, option_key",
-            )
+        (DbPool::Sqlite(p), None) => Ok(sqlx::query(SELECT_ALL)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
-        (DbPool::Sqlite(p), Some(ns)) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? ORDER BY namespace, option_key",
-            )
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
+        (DbPool::Sqlite(p), Some(ns)) => Ok(sqlx::query(SELECT_BY_NS_QM)
             .bind(ns)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
-        (DbPool::Mysql(p), None) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options ORDER BY namespace, option_key",
-            )
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
+        (DbPool::Mysql(p), None) => Ok(sqlx::query(SELECT_ALL)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
-        (DbPool::Mysql(p), Some(ns)) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? ORDER BY namespace, option_key",
-            )
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
+        (DbPool::Mysql(p), Some(ns)) => Ok(sqlx::query(SELECT_BY_NS_QM)
             .bind(ns)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
-        (DbPool::Postgres(p), None) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options ORDER BY namespace, option_key",
-            )
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
+        (DbPool::Postgres(p), None) => Ok(sqlx::query(SELECT_ALL)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
-        (DbPool::Postgres(p), Some(ns)) => {
-            let rows = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = $1 ORDER BY namespace, option_key",
-            )
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
+        (DbPool::Postgres(p), Some(ns)) => Ok(sqlx::query(SELECT_BY_NS_PG)
             .bind(ns)
             .fetch_all(p)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| RawOptionRow {
-                    namespace: r.get(0),
-                    owner: r.get(1),
-                    option_key: r.get(2),
-                    schema_version: r.get(3),
-                    revision: r.get(4),
-                    value_type: r.get(5),
-                    option_value: r.get(6),
-                    updated_at: r.get(7),
-                })
-                .collect())
-        }
+            .await?
+            .iter()
+            .map(decode_raw_option_row)
+            .collect()),
     }
 }
 
@@ -1198,64 +1137,31 @@ async fn fetch_single_option_row(
     namespace: &str,
     option_key: &str,
 ) -> Result<Option<RawOptionRow>> {
+    const SELECT_ONE_QM: &str = "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? AND option_key = ?";
+    const SELECT_ONE_PG: &str = "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = $1 AND option_key = $2";
+
     match pool {
-        DbPool::Sqlite(p) => {
-            let row = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? AND option_key = ?",
-            )
+        DbPool::Sqlite(p) => Ok(sqlx::query(SELECT_ONE_QM)
             .bind(namespace)
             .bind(option_key)
             .fetch_optional(p)
-            .await?;
-            Ok(row.map(|r| RawOptionRow {
-                namespace: r.get(0),
-                owner: r.get(1),
-                option_key: r.get(2),
-                schema_version: r.get(3),
-                revision: r.get(4),
-                value_type: r.get(5),
-                option_value: r.get(6),
-                updated_at: r.get(7),
-            }))
-        }
-        DbPool::Mysql(p) => {
-            let row = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = ? AND option_key = ?",
-            )
+            .await?
+            .as_ref()
+            .map(decode_raw_option_row)),
+        DbPool::Mysql(p) => Ok(sqlx::query(SELECT_ONE_QM)
             .bind(namespace)
             .bind(option_key)
             .fetch_optional(p)
-            .await?;
-            Ok(row.map(|r| RawOptionRow {
-                namespace: r.get(0),
-                owner: r.get(1),
-                option_key: r.get(2),
-                schema_version: r.get(3),
-                revision: r.get(4),
-                value_type: r.get(5),
-                option_value: r.get(6),
-                updated_at: r.get(7),
-            }))
-        }
-        DbPool::Postgres(p) => {
-            let row = sqlx::query(
-                "SELECT namespace, owner, option_key, schema_version, revision, value_type, option_value, updated_at FROM options WHERE namespace = $1 AND option_key = $2",
-            )
+            .await?
+            .as_ref()
+            .map(decode_raw_option_row)),
+        DbPool::Postgres(p) => Ok(sqlx::query(SELECT_ONE_PG)
             .bind(namespace)
             .bind(option_key)
             .fetch_optional(p)
-            .await?;
-            Ok(row.map(|r| RawOptionRow {
-                namespace: r.get(0),
-                owner: r.get(1),
-                option_key: r.get(2),
-                schema_version: r.get(3),
-                revision: r.get(4),
-                value_type: r.get(5),
-                option_value: r.get(6),
-                updated_at: r.get(7),
-            }))
-        }
+            .await?
+            .as_ref()
+            .map(decode_raw_option_row)),
     }
 }
 

@@ -524,9 +524,6 @@ pub enum ServerDefaultIr {
     Integer {
         value: i64,
     },
-    Number {
-        raw: String,
-    },
     String {
         value: String,
     },
@@ -558,7 +555,6 @@ impl ServerDefaultIr {
                 "true".to_string()
             }
             (Self::Integer { value }, _) => value.to_string(),
-            (Self::Number { raw }, _) => raw.clone(),
             (Self::String { value }, _) => format!("'{}'", value.replace('\'', "''")),
             (Self::CurrentTimestamp, _) => "CURRENT_TIMESTAMP".to_string(),
             (
@@ -583,7 +579,6 @@ impl ServerDefaultIr {
                 }
             }
             Self::Integer { value } => format!("sa.text(\"{value}\")"),
-            Self::Number { raw } => format!("sa.text({raw:?})"),
             Self::String { value } => {
                 let sql_lit = format!("'{}'", value.replace('\'', "''"));
                 format!("sa.text({sql_lit:?})")
@@ -608,7 +603,6 @@ impl ServerDefaultIr {
                     "bool_true_or_1".to_string()
                 }
                 ServerDefaultIr::Integer { value } => value.to_string(),
-                ServerDefaultIr::Number { raw } => raw.trim().to_string(),
                 ServerDefaultIr::String { value } => format!("'{}'", value),
                 ServerDefaultIr::CurrentTimestamp => "CURRENT_TIMESTAMP".to_string(),
                 ServerDefaultIr::Expression { raw, .. } => {
@@ -1230,8 +1224,9 @@ impl SchemaIr {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn core_table_names(&self) -> BTreeSet<String> {
+    pub(crate) fn core_table_names(&self) -> BTreeSet<String> {
         self.tables
             .values()
             .filter(|t| !t.ownership.is_extension())

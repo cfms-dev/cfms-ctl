@@ -5,10 +5,16 @@ use futures_util::TryStreamExt;
 use indicatif::ProgressBar;
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::{ColumnIndex, Database, Decode, Row, Type, mysql::MySqlRow, postgres::PgRow, sqlite::SqliteRow};
+use sqlx::{
+    ColumnIndex, Database, Decode, Row, Type, ValueRef, mysql::MySqlRow, postgres::PgRow,
+    sqlite::SqliteRow,
+};
 use uuid::Uuid;
 use crate::core::error::{CfmsError, Result};
 use crate::db::backend::{DatabaseKind, DbPool};
+use crate::db::query::{
+    decode_mysql_uuid, decode_postgres_uuid, decode_sqlite_uuid, placeholder,
+};
 use crate::db::schema::SchemaInspector;
 use crate::ops::audit::archive::{AuditEntryRow, StagedArchiveWriter};
 use crate::ops::audit::filter::ResolvedAuditFilter;
@@ -51,39 +57,29 @@ trait AuditUuidColumn {
 
 impl AuditUuidColumn for SqliteRow {
     fn decode_uuid_col(&self, col: &str) -> Result<Option<Uuid>> {
-        match self.try_get::<Option<String>, _>(col) {
-            Ok(Some(raw)) => parse_uuid_text(&raw, col).map(Some),
-            Ok(None) => Ok(None),
-            Err(text_err) => match self.try_get::<Option<Vec<u8>>, _>(col) {
-                Ok(Some(bytes)) => Uuid::from_slice(&bytes).map(Some).map_err(|e| {
-                    CfmsError::Database(format!("Invalid binary UUID in `{col}`: {e}"))
-                }),
-                Ok(None) => Ok(None),
-                Err(_) => Err(text_err.into()),
-            },
+        if self.try_get_raw(col)?.is_null() {
+            return Ok(None);
         }
+        decode_sqlite_uuid(self, col, col).map(Some)
     }
 }
 
 impl AuditUuidColumn for MySqlRow {
     fn decode_uuid_col(&self, col: &str) -> Result<Option<Uuid>> {
-        match self.try_get::<Option<String>, _>(col)? {
-            Some(raw) => parse_uuid_text(&raw, col).map(Some),
-            None => Ok(None),
+        if self.try_get_raw(col)?.is_null() {
+            return Ok(None);
         }
+        decode_mysql_uuid(self, col, col).map(Some)
     }
 }
 
 impl AuditUuidColumn for PgRow {
     fn decode_uuid_col(&self, col: &str) -> Result<Option<Uuid>> {
-        Ok(self.try_get::<Option<Uuid>, _>(col)?)
+        if self.try_get_raw(col)?.is_null() {
+            return Ok(None);
+        }
+        decode_postgres_uuid(self, col, col).map(Some)
     }
-}
-
-fn parse_uuid_text(raw: &str, col: &str) -> Result<Uuid> {
-    Uuid::parse_str(raw.trim()).map_err(|e| {
-        CfmsError::Database(format!("Invalid UUID '{raw}' in column `{col}`: {e}"))
-    })
 }
 
 /// Maximum number of `IN (...)` IDs allowed in a single delete batch for `kind`.
@@ -595,13 +591,6 @@ pub async fn delete_id_batch(pool: &DbPool, ids: &[String]) -> Result<u64> {
     }
 
     Ok(deleted_total)
-}
-
-fn placeholder(kind: DatabaseKind, one_based_idx: usize) -> String {
-    match kind {
-        DatabaseKind::Sqlite | DatabaseKind::Mysql => "?".to_string(),
-        DatabaseKind::Postgresql => format!("${one_based_idx}"),
-    }
 }
 
 struct SqlPredicateBuilder {

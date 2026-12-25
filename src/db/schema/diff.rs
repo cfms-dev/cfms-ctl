@@ -260,17 +260,14 @@ pub fn diff_schemas(
         let mut table_mid: Vec<SchemaOp> = Vec::new();
         let mut table_post: Vec<SchemaOp> = Vec::new();
 
-        diff_single_table(
-            old_table,
-            new_table,
-            opts,
-            compare_comments,
-            &mut table_pre,
-            &mut table_mid,
-            &mut table_post,
-            &mut ambiguous_renames,
-            &mut warnings,
-        );
+        let mut sink = TableDiffSink {
+            pre_ops: &mut table_pre,
+            mid_ops: &mut table_mid,
+            post_ops: &mut table_post,
+            ambiguous_map: &mut ambiguous_renames,
+            warnings: &mut warnings,
+        };
+        diff_single_table(old_table, new_table, opts, compare_comments, &mut sink);
 
         let needs_sqlite_rebuild = opts.coalesce_sqlite_rebuilds
             && opts.dialect == Some(DatabaseKind::Sqlite)
@@ -474,18 +471,28 @@ fn already_dropping_fk(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TableDiffSink<'a> {
+    pre_ops: &'a mut Vec<SchemaOp>,
+    mid_ops: &'a mut Vec<SchemaOp>,
+    post_ops: &'a mut Vec<SchemaOp>,
+    ambiguous_map: &'a mut BTreeMap<String, Vec<AmbiguousRenameCandidate>>,
+    warnings: &'a mut Vec<String>,
+}
+
 fn diff_single_table(
     old_table: &TableIr,
     new_table: &TableIr,
     opts: &DiffOptions,
     compare_comments: bool,
-    pre_ops: &mut Vec<SchemaOp>,
-    mid_ops: &mut Vec<SchemaOp>,
-    post_ops: &mut Vec<SchemaOp>,
-    ambiguous_map: &mut BTreeMap<String, Vec<AmbiguousRenameCandidate>>,
-    warnings: &mut Vec<String>,
+    sink: &mut TableDiffSink<'_>,
 ) {
+    let TableDiffSink {
+        pre_ops,
+        mid_ops,
+        post_ops,
+        ambiguous_map,
+        warnings,
+    } = sink;
     let old_cols: BTreeMap<&str, &ColumnIr> =
         old_table.columns.iter().map(|c| (c.name.as_str(), c)).collect();
     let new_cols: BTreeMap<&str, &ColumnIr> =
@@ -869,14 +876,10 @@ fn build_sqlite_copy_mapping(
     new_to_old_override: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let old_col_names: BTreeSet<&str> = old_table.columns.iter().map(|c| c.name.as_str()).collect();
-    let mut rev_rename = BTreeMap::new();
-    for (old_c, new_c) in new_to_old_override {
-        rev_rename.insert(new_c.as_str(), old_c.as_str());
-    }
 
     let mut mapping = Vec::new();
     for new_col in new_table.data_columns() {
-        let select_expr = if let Some(&old_name) = rev_rename.get(new_col.name.as_str()) {
+        let select_expr = if let Some(old_name) = new_to_old_override.get(new_col.name.as_str()) {
             quote_ident_if_needed(old_name, DatabaseKind::Sqlite).into_owned()
         } else if old_col_names.contains(new_col.name.as_str()) {
             quote_ident_if_needed(&new_col.name, DatabaseKind::Sqlite).into_owned()
@@ -1346,8 +1349,131 @@ fn render_sql_tokens(tokens: &[SqlToken]) -> String {
     out
 }
 
+fn strip_pg_type_casts(tokens: &mut Vec<SqlToken>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i], SqlToken::Op(op) if op == "::") {
+            i += 1;
+            // Consume PostgreSQL type name (single or multi-word like `character varying`,
+            // `double precision`, `timestamp with time zone`, plus optional `(N)` and `[]`).
+            while i < tokens.len() {
+                match &tokens[i] {
+                    SqlToken::Word(w)
+                        if matches!(
+                            w.as_str(),
+                            "character"
+                                | "varying"
+                                | "double"
+                                | "precision"
+                                | "timestamp"
+                                | "time"
+                                | "with"
+                                | "without"
+                                | "zone"
+                                | "text"
+                                | "varchar"
+                                | "bpchar"
+                                | "char"
+                                | "integer"
+                                | "int"
+                                | "int2"
+                                | "int4"
+                                | "int8"
+                                | "smallint"
+                                | "bigint"
+                                | "boolean"
+                                | "bool"
+                                | "numeric"
+                                | "decimal"
+                                | "real"
+                                | "float4"
+                                | "float8"
+                                | "bytea"
+                                | "uuid"
+                                | "json"
+                                | "jsonb"
+                                | "date"
+                                | "regclass"
+                        ) =>
+                    {
+                        i += 1;
+                    }
+                    SqlToken::LParen => {
+                        if let Some(close) = find_matching_rparen(tokens, i) {
+                            i = close + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    SqlToken::Op(op)
+                        if op == "["
+                            && matches!(
+                                tokens.get(i + 1),
+                                Some(SqlToken::Op(close)) if close == "]"
+                            ) =>
+                    {
+                        i += 2;
+                    }
+                    SqlToken::Op(op) if op == "[]" => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    *tokens = out;
+}
+
+fn normalize_pg_any_array(tokens: &mut Vec<SqlToken>) {
+    // Convert PostgreSQL `= any (array[a, b, c])` and `= any ((array[a, b, c]))` -> `in (a, b, c)`
+    let mut i = 0;
+    while i + 5 < tokens.len() {
+        let is_eq = matches!(&tokens[i], SqlToken::Op(op) if op == "=");
+        let is_any = matches!(&tokens[i + 1], SqlToken::Word(w) if w == "any");
+        let is_lparen = tokens[i + 2] == SqlToken::LParen;
+        if is_eq
+            && is_any
+            && is_lparen
+            && let Some(rparen) = find_matching_rparen(tokens, i + 2)
+        {
+            // Peel any extra balanced parentheses wrapping `array[...]` (e.g. `((ARRAY[...])::text[])`).
+            let mut inner_start = i + 3;
+            let mut inner_end = rparen;
+            while inner_start + 1 < inner_end
+                && tokens[inner_start] == SqlToken::LParen
+                && find_matching_rparen(tokens, inner_start) == Some(inner_end - 1)
+            {
+                inner_start += 1;
+                inner_end -= 1;
+            }
+            if inner_end > inner_start + 2
+                && matches!(&tokens[inner_start], SqlToken::Word(w) if w == "array")
+                && matches!(&tokens[inner_start + 1], SqlToken::Op(op) if op == "[")
+                && matches!(&tokens[inner_end - 1], SqlToken::Op(op) if op == "]")
+            {
+                let inner: Vec<SqlToken> = tokens[inner_start + 2..inner_end - 1].to_vec();
+                let mut replacement = Vec::with_capacity(inner.len() + 3);
+                replacement.push(SqlToken::Word("in".to_string()));
+                replacement.push(SqlToken::LParen);
+                replacement.extend(inner);
+                replacement.push(SqlToken::RParen);
+                tokens.splice(i..=rparen, replacement);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 fn normalize_sql_expr(expr: &str) -> String {
     let mut tokens = tokenize_sql_expr(expr);
+    strip_pg_type_casts(&mut tokens);
+    normalize_pg_any_array(&mut tokens);
     remove_redundant_parens(&mut tokens);
     render_sql_tokens(&tokens)
 }
@@ -1567,5 +1693,88 @@ mod tests {
             .operations
             .iter()
             .any(|op| matches!(op, SchemaOp::SqliteRebuildTable { .. })));
+    }
+
+    #[test]
+    fn sqlite_rebuild_rename_preserves_old_column_in_copy_mapping() {
+        let old = builtin_schema_ir(false);
+        let mut new = builtin_schema_ir(false);
+
+        let users = new.tables.get_mut("users").unwrap();
+        let nick = users
+            .columns
+            .iter_mut()
+            .find(|c| c.name == "nickname")
+            .unwrap();
+        nick.name = "display_name".to_string();
+        nick.canonical_type = CanonicalType::Varchar { length: Some(128) };
+
+        let mut rename = RenameConfig::default();
+        rename
+            .insert_override_spec("users.nickname=display_name")
+            .unwrap();
+        let opts = DiffOptions {
+            dialect: Some(DatabaseKind::Sqlite),
+            rename,
+            ..Default::default()
+        };
+        let plan = diff_schemas(&old, &new, &opts);
+        let rebuild = plan
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                SchemaOp::SqliteRebuildTable {
+                    new_table,
+                    column_mapping,
+                    ..
+                } if new_table.name == "users" => Some(column_mapping),
+                _ => None,
+            })
+            .expect("expected SqliteRebuildTable for users");
+
+        assert!(
+            rebuild
+                .iter()
+                .any(|(new_col, select_expr)| new_col == "display_name"
+                    && select_expr.contains("nickname")),
+            "expected display_name to copy from nickname, got: {rebuild:?}"
+        );
+    }
+
+    #[test]
+    fn postgres_type_casts_and_any_array_normalize_to_zero_drift() {
+        let code = builtin_schema_ir(false);
+        let mut live = code.clone();
+        live.source = ExtractionSource::LiveDatabase;
+
+        if let Some(dacl_rules) = live.tables.get_mut("dacl_rules") {
+            for ck in &mut dacl_rules.checks {
+                match ck.name.as_deref() {
+                    Some("ck_dacl_rules_effect") => {
+                        ck.expression =
+                            "((effect)::text = ANY ((ARRAY['allow'::character varying, 'deny'::character varying])::text[]))"
+                                .to_string();
+                    }
+                    Some("ck_dacl_rules_scope") => {
+                        ck.expression =
+                            "((scope)::text = ANY ((ARRAY['self'::character varying, 'dirs'::character varying, 'docs'::character varying, 'all'::character varying])::text[]))"
+                                .to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let plan = diff_schemas(
+            &live,
+            &code,
+            &DiffOptions {
+                dialect: Some(DatabaseKind::Postgresql),
+                include_extensions: false,
+                compare_comments: false,
+                ..Default::default()
+            },
+        );
+        assert!(plan.is_empty(), "expected zero drift for PostgreSQL normalized CHECKs, got: {:?}", plan.operations);
     }
 }

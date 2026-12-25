@@ -1108,7 +1108,7 @@ async fn handle_purge_data(ctx: &AppContext, args: ExtensionPurgeDataArgs) -> Re
     let db_cfg = config_doc.database_config()?;
     let need_preview =
         args.dry_run || (!ctx.global.yes && ctx.ui.format() == OutputFormat::Human);
-    let mut report = if need_preview {
+    let preview_report = if need_preview {
         let pool = crate::db::backend::DbPool::connect(&db_cfg, &paths).await?;
         let mut purge_warnings = Vec::new();
         let preview_res = {
@@ -1132,35 +1132,15 @@ async fn handle_purge_data(ctx: &AppContext, args: ExtensionPurgeDataArgs) -> Re
                 )));
             }
         }
-        build_purge_data_report(&plan, &summary, server_running, args.dry_run, false)
-    } else {
-        ExtensionPurgeDataReport {
-            identifier: plan.identifier.clone(),
-            display_name: plan.display_name.clone(),
-            version: plan.version.clone(),
-            directory: plan
-                .target_directory
-                .as_ref()
-                .map(|p| p.display().to_string()),
-            installed: plan.installed,
-            broken_target: plan.broken_target,
-            retired_identifier: plan.retired_identifier,
-            currently_enabled: plan.currently_enabled,
-            can_apply: plan.blockers.is_empty(),
-            blockers: plan.blockers.clone(),
-            options_only: plan.options_only,
-            option_entries: 0,
-            state_entries: 0,
-            option_namespaces: plan.option_namespaces.clone(),
-            extension_tables: BTreeMap::new(),
-            python_hook_detected: false,
-            python_hook_executed: false,
-            audit_logged: false,
+        Some(build_purge_data_report(
+            &plan,
+            &summary,
             server_running,
-            dry_run: args.dry_run,
-            applied: false,
-            warnings: plan.warnings.clone(),
-        }
+            args.dry_run,
+            false,
+        ))
+    } else {
+        None
     };
 
     let prompt = if plan.options_only {
@@ -1174,8 +1154,12 @@ async fn handle_purge_data(ctx: &AppContext, args: ExtensionPurgeDataArgs) -> Re
             plan.identifier
         )
     };
-    if !confirm_or_dry_run(ctx, &report, args.dry_run, &prompt)? {
-        return Ok(());
+    if let Some(ref report) = preview_report {
+        if !confirm_or_dry_run(ctx, report, args.dry_run, &prompt)? {
+            return Ok(());
+        }
+    } else {
+        confirm_or_abort(&prompt, ctx.global.yes, ctx.ui.format())?;
     }
 
     let _server_lock = ctx.acquire_server_lock(&paths, false)?;
@@ -1187,7 +1171,7 @@ async fn handle_purge_data(ctx: &AppContext, args: ExtensionPurgeDataArgs) -> Re
     plan.warnings.extend(purge_warnings);
     let summary = exec_res?;
 
-    report = build_purge_data_report(&plan, &summary, false, false, true);
+    let report = build_purge_data_report(&plan, &summary, false, false, true);
     ctx.ui.render(&report);
     Ok(())
 }

@@ -110,6 +110,9 @@ pub fn now_compact_utc_filename() -> String {
 /// (`YYYY-MM-DD[T| ]HH:MM:SS[.frac]`) without a timezone offset.
 #[must_use]
 pub fn looks_like_naive_iso8601(input: &str) -> bool {
+    if !input.is_ascii() {
+        return false;
+    }
     let bytes = input.as_bytes();
     if bytes.len() < 10 {
         return false;
@@ -219,5 +222,7 @@ mod tests {
         assert!(!looks_like_naive_iso8601("2026-01-02T03:04:05Z"));
         assert!(!looks_like_naive_iso8601("2026-13-40"));
         assert!(!looks_like_naive_iso8601("not-a-date"));
+        // Multi-byte UTF-8 input >= 10 bytes must return false without panicking
+        assert!(!looks_like_naive_iso8601("今天不是日期"));
     }
 }

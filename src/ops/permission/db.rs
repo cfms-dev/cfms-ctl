@@ -11,6 +11,7 @@ use sqlx::Row;
 use crate::cli::permission::PermissionScope;
 use crate::core::error::{CfmsError, Result};
 use crate::db::backend::{DatabaseKind, DbPool};
+use crate::db::query::placeholders_from;
 use crate::db::schema::SchemaInspector;
 use crate::ops::audit::db::dialect_delete_chunk_cap;
 use crate::ops::permission::defaults::DefaultGroupPermissions;
@@ -30,14 +31,14 @@ const NETWORK_INSERT_CHUNK_ROWS: usize = 1_000;
 
 /// Permission table selector (`user_permissions` vs `group_permissions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionTable {
+enum PermissionTable {
     User,
     Group,
 }
 
 impl PermissionTable {
     #[must_use]
-    pub const fn table_name(self) -> &'static str {
+    const fn table_name(self) -> &'static str {
         match self {
             Self::User => "user_permissions",
             Self::Group => "group_permissions",
@@ -45,7 +46,7 @@ impl PermissionTable {
     }
 
     #[must_use]
-    pub const fn index_name(self) -> &'static str {
+    const fn index_name(self) -> &'static str {
         match self {
             Self::User => "ix_user_permissions_end_time_id",
             Self::Group => "ix_group_permissions_end_time_id",
@@ -556,7 +557,7 @@ async fn delete_one_expired_batch(
 
             let chunk_cap = dialect_delete_chunk_cap(DatabaseKind::Mysql);
             for chunk in ids.chunks(chunk_cap) {
-                let ph = in_placeholders(DatabaseKind::Mysql, 1, chunk.len());
+                let ph = placeholders_from(DatabaseKind::Mysql, 1, chunk.len());
                 let del_sql = format!(
                     "DELETE FROM {tname} WHERE id IN ({ph}) AND end_time IS NOT NULL AND end_time < ?"
                 );
@@ -829,7 +830,7 @@ async fn fetch_target_group_names(
     }
 
     let kind = exec.kind();
-    let ph = in_placeholders(kind, 1, sorted_groups.len());
+    let ph = placeholders_from(kind, 1, sorted_groups.len());
     let lock_suffix = match exec {
         DbExec::Tx(DbTx::Mysql(_) | DbTx::Postgres(_)) => " ORDER BY group_name ASC FOR UPDATE",
         _ => "",
@@ -869,7 +870,7 @@ async fn fetch_group_permission_rows(
     }
 
     let kind = exec.kind();
-    let ph = in_placeholders(kind, 1, present_groups.len());
+    let ph = placeholders_from(kind, 1, present_groups.len());
     let lock_suffix = match exec {
         DbExec::Tx(DbTx::Mysql(_) | DbTx::Postgres(_)) => " ORDER BY id ASC FOR UPDATE",
         _ => "",
@@ -963,14 +964,4 @@ async fn insert_missing_group_permissions(
     }
 
     Ok(total_inserted)
-}
-
-fn in_placeholders(kind: DatabaseKind, start_idx: usize, count: usize) -> String {
-    match kind {
-        DatabaseKind::Sqlite | DatabaseKind::Mysql => vec!["?"; count].join(", "),
-        DatabaseKind::Postgresql => (start_idx..start_idx + count)
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    }
 }

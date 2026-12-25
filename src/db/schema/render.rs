@@ -421,7 +421,7 @@ pub fn render_native_ddl_sql(
     let set_alembic_version_sql = if opts.include_alembic_version_stamp {
         plan.to_revision.as_ref().map(|rev| {
             format!(
-                "DELETE FROM alembic_version; INSERT INTO alembic_version (version_num) VALUES ('{}')",
+                "CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY);\nDELETE FROM alembic_version;\nINSERT INTO alembic_version (version_num) VALUES ('{}')",
                 rev.replace('\'', "''")
             )
         })
@@ -429,8 +429,9 @@ pub fn render_native_ddl_sql(
         None
     };
 
-    // SQLite forbids toggling PRAGMA foreign_keys inside an explicit transaction.
-    let wrap_in_transaction = opts.wrap_in_transaction && !needs_sqlite_fk_toggle;
+    // PRAGMA foreign_keys = OFF/ON sits outside BEGIN/COMMIT in native_ddl.sql.j2, so
+    // transactions remain valid on SQLite even when FK checks are toggled around rebuilds.
+    let wrap_in_transaction = opts.wrap_in_transaction;
 
     let tmpl = TEMPLATE_ENV
         .get_template("native_ddl")
@@ -662,9 +663,18 @@ fn build_alembic_body_lines(
                     check.effective_name(table, DatabaseKind::Postgresql)
                 ));
             }
-            SchemaOp::AddForeignKey { table, fk, .. } => {
+            SchemaOp::AddForeignKey {
+                table,
+                fk,
+                from_deferred_cycle,
+            } => {
                 let up = batch_up_by_table.entry(table.clone()).or_default();
                 up.extend(risk_lines);
+                if *from_deferred_cycle {
+                    up.push(format!(
+                        "# Deferred cyclic foreign key added after table creation on `{table}`"
+                    ));
+                }
                 up.push(format_alembic_batch_fk(table, fk));
                 let dn = batch_down_by_table.entry(table.clone()).or_default();
                 dn.push(format!(
@@ -732,9 +742,13 @@ fn build_alembic_body_lines(
             .into_iter()
             .map(|c| format!("# {c}"))
             .collect();
-        if let SchemaOp::CreateTable { table, .. } = op {
+        if let SchemaOp::CreateTable {
+            table,
+            deferred_fk_names,
+        } = op
+        {
             upgrade_lines.extend(risk_lines);
-            upgrade_lines.extend(alembic_create_table_lines(table));
+            upgrade_lines.extend(alembic_create_table_lines(table, deferred_fk_names));
             downgrade_entries.push(vec![format!("op.drop_table({:?})", table.name)]);
         }
     }
@@ -875,7 +889,10 @@ fn format_alembic_batch_fk(table: &str, fk: &ForeignKeyIr) -> String {
     format!("batch_op.create_foreign_key({})", args.join(", "))
 }
 
-fn alembic_create_table_lines(table: &crate::db::schema::ir::TableIr) -> Vec<String> {
+fn alembic_create_table_lines(
+    table: &crate::db::schema::ir::TableIr,
+    deferred_fk_names: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
     let mut lines = vec!["op.create_table(".to_string(), format!("    {:?},", table.name)];
     for col in &table.columns {
         lines.push(format!("    {},", alembic_sa_column(col)));
@@ -914,6 +931,12 @@ fn alembic_create_table_lines(table: &crate::db::schema::ir::TableIr) -> Vec<Str
     }
     for fk in &table.foreign_keys {
         let fk_name = fk.effective_name(&table.name, DatabaseKind::Postgresql);
+        if deferred_fk_names.contains(&fk_name)
+            || deferred_fk_names.contains(&fk.effective_name(&table.name, DatabaseKind::Mysql))
+            || deferred_fk_names.contains(&fk.effective_name(&table.name, DatabaseKind::Sqlite))
+        {
+            continue;
+        }
         let ref_targets: Vec<String> = fk
             .ref_columns
             .iter()

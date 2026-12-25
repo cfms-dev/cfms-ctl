@@ -6,10 +6,10 @@ pub mod s3;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::Stream;
-use tokio::sync::Mutex;
+use crate::core::atomic::is_windows_reserved_name;
 use crate::core::config::{ConfigDocument, StorageProviderKind};
 use crate::core::error::{CfmsError, Result};
 use crate::core::paths::WorkspacePaths;
@@ -44,26 +44,26 @@ impl RollbackTracker {
     }
 
     pub async fn record_written(&self, path: String) {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.written_paths.push(path);
     }
 
     pub async fn register_multipart(&self, key: String, upload_id: String) {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_multiparts.insert(key, upload_id);
     }
 
     pub async fn clear_multipart(&self, key: &str) {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_multiparts.remove(key);
     }
 
     pub async fn snapshot_for_rollback(&self) -> (Vec<String>, Vec<(String, String)>) {
-        let guard = self.state.lock().await;
-        let mut seen = HashSet::new();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(guard.written_paths.len());
         let mut unique_paths = Vec::with_capacity(guard.written_paths.len());
         for p in guard.written_paths.iter().rev() {
-            if seen.insert(p.clone()) {
+            if seen.insert(p.as_str()) {
                 unique_paths.push(p.clone());
             }
         }
@@ -167,9 +167,13 @@ pub fn validate_storage_relative_path(relative_path: &str) -> Result<&str> {
                 "Unsafe path segment in storage path '{relative_path}'"
             )));
         }
-        if segment.contains(':') || segment.ends_with(' ') || segment.ends_with('.') {
+        if segment.contains(':')
+            || segment.ends_with(' ')
+            || segment.ends_with('.')
+            || is_windows_reserved_name(segment)
+        {
             return Err(CfmsError::ArchiveIntegrity(format!(
-                "Unsupported filename character in storage path '{relative_path}'"
+                "Unsupported filename character or reserved name in storage path '{relative_path}'"
             )));
         }
     }

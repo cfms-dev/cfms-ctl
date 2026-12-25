@@ -78,7 +78,7 @@ pub fn is_windows_reserved_name(segment: &str) -> bool {
     }
     let bytes = base.as_bytes();
     bytes.len() == 4
-        && (base[..3].eq_ignore_ascii_case("COM") || base[..3].eq_ignore_ascii_case("LPT"))
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
         && matches!(bytes[3], b'1'..=b'9')
 }
 
@@ -95,7 +95,18 @@ pub fn ensure_safe_directory_chain(base: &Path, rel: &Path) -> Result<()> {
 
     let mut cur = base.to_path_buf();
     for comp in rel.components() {
-        cur.push(comp);
+        match comp {
+            std::path::Component::Normal(part) => cur.push(part),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(CfmsError::ArchiveIntegrity(format!(
+                    "Refusing unsafe relative directory component in '{}'",
+                    rel.display()
+                )));
+            }
+        }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse_point(&meta) {
@@ -155,7 +166,7 @@ pub fn atomic_write(target_path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 /// Back up `target_path` (verifying `expected_current_source`) and atomically replace it with `new_contents`.
-pub fn write_with_timestamped_backup(
+pub(crate) fn write_with_timestamped_backup(
     target_path: &Path,
     expected_current_source: &str,
     new_contents: &[u8],
@@ -194,6 +205,10 @@ mod tests {
         assert!(is_windows_reserved_name("nul .txt"));
         assert!(is_windows_reserved_name("COM1 .log"));
         assert!(!is_windows_reserved_name("config.toml"));
+        // Multi-byte UTF-8 names with 4-byte stems must never panic on byte-index slicing
+        assert!(!is_windows_reserved_name("a中.py"));
+        assert!(!is_windows_reserved_name("abé.json"));
+        assert!(!is_windows_reserved_name("🎉.txt"));
     }
 
     #[test]

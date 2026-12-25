@@ -16,16 +16,16 @@ use crate::{
 };
 
 /// Default GitHub repository owner for `cfms-ctl` releases.
-pub const DEFAULT_REPO_OWNER: &str = "cfms-dev";
+const DEFAULT_REPO_OWNER: &str = "cfms-dev";
 /// Default GitHub repository name for `cfms-ctl` releases.
-pub const DEFAULT_REPO_NAME: &str = "cfms-ctl";
+const DEFAULT_REPO_NAME: &str = "cfms-ctl";
 /// Binary name distributed by `cargo-dist`.
-pub const BIN_NAME: &str = "cfms-ctl";
+const BIN_NAME: &str = "cfms-ctl";
 
 /// Outcome status of a `self-update` check or installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SelfUpdateStatus {
+enum SelfUpdateStatus {
     UpToDate,
     UpdateAvailable,
     Updated,
@@ -33,7 +33,7 @@ pub enum SelfUpdateStatus {
 
 /// Structured report emitted by `cfms-ctl self-update`.
 #[derive(Debug, Clone, Serialize)]
-pub struct SelfUpdateReport {
+struct SelfUpdateReport {
     pub status: SelfUpdateStatus,
     pub check_only: bool,
     pub repository: String,
@@ -46,6 +46,8 @@ pub struct SelfUpdateReport {
     pub asset_name: Option<String>,
     pub checksum_asset: Option<String>,
     pub install_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl CommandReport for SelfUpdateReport {
@@ -76,6 +78,9 @@ impl CommandReport for SelfUpdateReport {
         };
         table.row("Status", status_label);
         table.print();
+        for warning in &self.warnings {
+            ui.print_warning(warning);
+        }
         println!();
 
         match self.status {
@@ -103,7 +108,7 @@ impl CommandReport for SelfUpdateReport {
 
 /// Resolve the GitHub `(owner, repo)` coordinates, allowing environment overrides for testing or mirrors.
 #[must_use]
-pub fn resolve_repo_coordinates() -> (String, String) {
+fn resolve_repo_coordinates() -> (String, String) {
     let owner = std::env::var("CFMS_UPDATE_REPO_OWNER")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -122,7 +127,7 @@ pub fn resolve_repo_coordinates() -> (String, String) {
 /// If the user passes `0.2.0`, tries `["v0.2.0", "0.2.0"]` because `cargo-dist` tag conventions
 /// typically prefix versions with `v`. If the user passes `v0.2.0`, tries `["v0.2.0", "0.2.0"]`.
 #[must_use]
-pub fn candidate_release_tags(requested: &str) -> Vec<String> {
+fn candidate_release_tags(requested: &str) -> Vec<String> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -151,7 +156,7 @@ fn release_tag_from_release(release: &Release, pinned_tag: Option<&str>) -> Stri
 ///
 /// Explicitly ignores sidecar files such as `.sha256`, `.sig`, `.asc`, `.pdb`, `.debug`, and `.dSYM`.
 #[must_use]
-pub fn select_cargo_dist_asset(
+fn select_cargo_dist_asset(
     assets: &[ReleaseAsset],
     bin_name: &str,
     target: &str,
@@ -195,7 +200,7 @@ pub fn select_cargo_dist_asset(
 /// - `cargo-dist` `.tar.xz` / `.tar.gz` archives nest the binary inside a `{bin_name}-{target}/`
 ///   top-level directory (`cfms-ctl-{target}/cfms-ctl`).
 #[must_use]
-pub fn archive_bin_path_for_asset(
+fn archive_bin_path_for_asset(
     asset_name: &str,
     bin_name: &str,
     target: &str,
@@ -211,7 +216,7 @@ pub fn archive_bin_path_for_asset(
 
 /// Locate the best checksum sidecar asset in the release (`<asset>.sha256` or `sha256.sum`).
 #[must_use]
-pub fn checksum_asset_for_release(
+fn checksum_asset_for_release(
     assets: &[ReleaseAsset],
     selected_asset_name: &str,
 ) -> Option<String> {
@@ -226,7 +231,8 @@ pub fn checksum_asset_for_release(
 }
 
 /// Compare two bare SemVer strings and return `true` if `candidate` is strictly newer than `current`.
-pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
+#[cfg(test)]
+fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
     let cur = Version::parse(current.trim_start_matches('v')).map_err(|e| {
         CfmsError::SelfUpdate(format!("Invalid current version '{current}': {e}"))
     })?;
@@ -282,7 +288,14 @@ async fn fetch_target_release(
         for tag in candidates {
             match updater.get_release_version_async(&tag).await {
                 Ok(release) => return Ok((release, Some(tag))),
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let is_not_found = msg.contains("404") || msg.to_ascii_lowercase().contains("not found");
+                    last_err = Some(err);
+                    if !is_not_found {
+                        break;
+                    }
+                }
             }
         }
         let err_msg = last_err.map_or_else(
@@ -334,14 +347,17 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
         .as_ref()
         .and_then(|asset| checksum_asset_for_release(release.assets(), asset.name()));
 
+    let cur_semver = Version::parse(current_version.trim_start_matches('v')).map_err(|e| {
+        CfmsError::SelfUpdate(format!("Invalid current version '{current_version}': {e}"))
+    })?;
+    let tgt_semver = Version::parse(target_version.trim_start_matches('v')).map_err(|e| {
+        CfmsError::SelfUpdate(format!("Invalid release version '{target_version}': {e}"))
+    })?;
+    let is_newer = tgt_semver > cur_semver;
     let should_update = if args.version.is_some() {
-        let cur = Version::parse(current_version.trim_start_matches('v'))
-            .map_err(|e| CfmsError::SelfUpdate(e.to_string()))?;
-        let tgt = Version::parse(target_version.trim_start_matches('v'))
-            .map_err(|e| CfmsError::SelfUpdate(e.to_string()))?;
-        cur != tgt
+        cur_semver != tgt_semver
     } else {
-        is_newer_version(current_version, &target_version)?
+        is_newer
     };
 
     if !should_update {
@@ -358,6 +374,7 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
             asset_name: selected_asset.as_ref().map(|a| a.name().to_owned()),
             checksum_asset,
             install_path,
+            warnings: Vec::new(),
         };
         ctx.ui.render(&report);
         return Ok(());
@@ -383,6 +400,7 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
             asset_name: Some(asset.name().to_owned()),
             checksum_asset,
             install_path,
+            warnings: Vec::new(),
         };
         ctx.ui.render(&report);
         return Ok(());
@@ -408,9 +426,7 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
     // When a user explicitly requests a downgrade/reinstall via `--version`, set `current_version`
     // on the inner updater to `0.0.0` so `self_update`'s `bump_is_greater` check allows installing
     // the pinned release tag.
-    let effective_current_version = if pinned_tag.is_some()
-        && !is_newer_version(current_version, &target_version)?
-    {
+    let effective_current_version = if pinned_tag.is_some() && !is_newer {
         "0.0.0"
     } else {
         current_version
@@ -431,11 +447,12 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
                 .cloned()
         });
 
+    let mut warnings = Vec::new();
     if let Some(ref sum_asset) = checksum_asset {
         builder.checksum_from_asset(sum_asset);
     } else {
-        ctx.ui.print_warning(&format!(
-            "Release v{target_version} does not publish a checksum sidecar asset for '{}'; proceeding without SHA-256 verification",
+        warnings.push(format!(
+            "Release v{target_version} does not publish a checksum sidecar asset for '{}'; proceeded without SHA-256 verification",
             asset.name()
         ));
     }
@@ -462,6 +479,7 @@ pub async fn handle(ctx: &AppContext, args: SelfUpdateArgs) -> Result<()> {
         asset_name: Some(asset.name().to_owned()),
         checksum_asset,
         install_path,
+        warnings,
     };
     ctx.ui.render(&report);
     Ok(())

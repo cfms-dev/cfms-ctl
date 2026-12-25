@@ -15,7 +15,10 @@ use zip::CompressionMethod;
 use zip::read::ZipArchive;
 use zip::result::ZipError;
 
-use crate::core::{CfmsError, Result, is_windows_reserved_name, retry_fs_op};
+use crate::core::archive::BoundedRead;
+use crate::core::{
+    CfmsError, Result, ensure_safe_directory_chain, is_windows_reserved_name, retry_fs_op,
+};
 use crate::ops::extension::catalog::{
     ENTRYPOINT_FILENAME, InstalledExtension, MANIFEST_FILENAME, MAX_MANIFEST_BYTES,
     is_symlink_or_reparse_point, parse_extension_manifest_str, symlink_stat_if_present,
@@ -592,7 +595,7 @@ fn stage_zip_into(
     for member in members {
         let dest = stage_root.join(&member.rel_path);
         if member.is_dir {
-            ensure_safe_directory_tree(stage_root, &member.rel_path)?;
+            ensure_safe_directory_chain(stage_root, &member.rel_path)?;
             if let Some(mode) = member.sanitized_unix_mode {
                 apply_unix_dir_mode(&dest, mode)?;
             }
@@ -602,7 +605,7 @@ fn stage_zip_into(
         if let Some(rel_parent) = member.rel_path.parent()
             && !rel_parent.as_os_str().is_empty()
         {
-            ensure_safe_directory_tree(stage_root, rel_parent)?;
+            ensure_safe_directory_chain(stage_root, rel_parent)?;
         }
 
         let remaining = MAX_UNCOMPRESSED_BYTES.saturating_sub(total_written);
@@ -742,7 +745,7 @@ fn stage_targz_into(
 
             let dest = stage_root.join(&member.rel_path);
             if member.is_dir {
-                ensure_safe_directory_tree(stage_root, &member.rel_path)?;
+                ensure_safe_directory_chain(stage_root, &member.rel_path)?;
                 if let Some(mode) = member.sanitized_unix_mode {
                     apply_unix_dir_mode(&dest, mode)?;
                 }
@@ -752,7 +755,7 @@ fn stage_targz_into(
             if let Some(rel_parent) = member.rel_path.parent()
                 && !rel_parent.as_os_str().is_empty()
             {
-                ensure_safe_directory_tree(stage_root, rel_parent)?;
+                ensure_safe_directory_chain(stage_root, rel_parent)?;
             }
 
             let remaining = MAX_UNCOMPRESSED_BYTES.saturating_sub(total_written);
@@ -988,7 +991,7 @@ impl Drop for ActiveUninstallRollback {
 }
 
 /// Normalize and validate an operator-supplied 64-hex-digit SHA-256 string.
-pub fn normalize_expected_sha256(raw: &str) -> Result<String> {
+pub(crate) fn normalize_expected_sha256(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(CfmsError::InvalidArgument(format!(
@@ -996,49 +999,6 @@ pub fn normalize_expected_sha256(raw: &str) -> Result<String> {
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
-}
-
-struct BoundedRead<R> {
-    inner: R,
-    remaining: u64,
-    limit: u64,
-}
-
-impl<R> BoundedRead<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self {
-            inner,
-            remaining: limit,
-            limit,
-        }
-    }
-
-    fn into_inner(self) -> R {
-        self.inner
-    }
-}
-
-impl<R: Read> Read for BoundedRead<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let mut probe = [0u8; 1];
-            let n = self.inner.read(&mut probe)?;
-            if n > 0 {
-                return Err(io::Error::other(format!(
-                    "Archive stream exceeded {}-byte decompressed safety limit",
-                    self.limit
-                )));
-            }
-            return Ok(0);
-        }
-        let max_read = (buf.len() as u64).min(self.remaining) as usize;
-        let n = self.inner.read(&mut buf[..max_read])?;
-        self.remaining -= n as u64;
-        Ok(n)
-    }
 }
 
 struct Sha256BoundedRead<R> {
@@ -1545,18 +1505,11 @@ fn ensure_extensions_root_safe(extensions_root: &Path) -> Result<()> {
     }
 }
 
-fn ensure_safe_directory_tree(base: &Path, rel: &Path) -> Result<()> {
-    crate::core::ensure_safe_directory_chain(base, rel)
-}
-
 #[cfg(unix)]
 fn apply_unix_file_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    // Never keep read-only barriers if owner write is missing? Preserve explicit sanitized rwx bits while ensuring owner read/write if empty.
-    let safe_mode = mode & 0o777;
-    if safe_mode != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(safe_mode))?;
-    }
+    let safe_mode = (mode & 0o755) | 0o600;
+    fs::set_permissions(path, fs::Permissions::from_mode(safe_mode))?;
     Ok(())
 }
 

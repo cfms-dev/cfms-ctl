@@ -36,7 +36,7 @@ use crate::ui::{
 
 /// Report for `cfms-ctl database status`.
 #[derive(Debug, Clone, Serialize)]
-pub struct DatabaseStatusReport {
+struct DatabaseStatusReport {
     pub dialect: DatabaseKind,
     pub endpoint: String,
     pub current_revision: Option<String>,
@@ -47,7 +47,7 @@ pub struct DatabaseStatusReport {
 
 /// Report for `cfms-ctl database upgrade`.
 #[derive(Debug, Clone, Serialize)]
-pub struct DatabaseUpgradeReport {
+struct DatabaseUpgradeReport {
     pub endpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emitted_sql_path: Option<String>,
@@ -59,7 +59,7 @@ pub struct DatabaseUpgradeReport {
 
 /// Report for `cfms-ctl database diff`.
 #[derive(Debug, Clone, Serialize)]
-pub struct DatabaseDiffReport {
+struct DatabaseDiffReport {
     pub from_source: String,
     pub to_target: String,
     pub dialect: DatabaseKind,
@@ -74,7 +74,7 @@ pub struct DatabaseDiffReport {
 
 /// Report for `cfms-ctl database export-ir`.
 #[derive(Debug, Clone, Serialize)]
-pub struct DatabaseExportIrReport {
+struct DatabaseExportIrReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written_path: Option<String>,
     pub source: ExtractionSource,
@@ -86,7 +86,7 @@ pub struct DatabaseExportIrReport {
 
 /// Report for `cfms-ctl database migrate`.
 #[derive(Debug, Clone, Serialize)]
-pub struct DatabaseMigrateReport {
+struct DatabaseMigrateReport {
     pub source_endpoint: String,
     pub target_endpoint: String,
     pub activated: bool,
@@ -573,18 +573,21 @@ async fn handle_status(ctx: &AppContext) -> Result<()> {
     let db_cfg = doc.database_config()?;
     let endpoint = db_cfg.display_endpoint(&paths);
 
-    let expected_revision = extract_code_schema_ir(
-        &paths,
-        ExtractorMode::Auto,
-        None,
-        None,
-        false,
-        true,
-    )
-    .await
-    .ok()
-    .and_then(|ir| ir.schema_revision)
-    .unwrap_or_else(|| LATEST_SCHEMA_REVISION.to_string());
+    // Fast-path expected revision lookup from pre-exported schema.ir.json or Alembic versions
+    // without spawning a Python interpreter on `database status`.
+    let expected_revision = paths
+        .discover_schema_ir_path(None)
+        .ok()
+        .flatten()
+        .and_then(|p| load_schema_ir_file(&p, false).ok())
+        .and_then(|ir| ir.schema_revision)
+        .or_else(|| {
+            paths
+                .discover_alembic_paths()
+                .and_then(|ap| crate::db::schema::analyze_alembic_directory(&ap.versions_dir).ok())
+                .and_then(|dag| dag.single_head)
+        })
+        .unwrap_or_else(|| LATEST_SCHEMA_REVISION.to_string());
 
     let pool = DbPool::connect(&db_cfg, &paths).await?;
     pool.ping().await?;
@@ -663,14 +666,23 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
 
     // Handle `--emit-sql` / `--emit-alembic` (never mutates DB).
     if args.emit_sql.is_some() || args.emit_alembic.is_some() {
-        let render_plan = match &plan.diff_plan {
-            Some(p) => p.clone(),
-            None => diff_schemas(
+        let render_plan = match (&plan.diff_plan, plan.strategy) {
+            (Some(p), _) => p.clone(),
+            (None, UpgradeStrategy::AlreadyAtTarget) => SchemaDiffPlan {
+                from_revision: plan.drift.current_revision.clone(),
+                to_revision: Some(plan.target_revision.clone()),
+                dialect: Some(pool.kind()),
+                operations: Vec::new(),
+                ambiguous_renames: std::collections::BTreeMap::new(),
+                table_rename_candidates: Vec::new(),
+                warnings: Vec::new(),
+            },
+            (None, _) => diff_schemas(
                 &SchemaIr::new(ExtractionSource::LiveDatabase, plan.drift.current_revision.clone()),
                 &plan.effective_target_ir,
                 &DiffOptions {
                     dialect: Some(pool.kind()),
-                    coalesce_sqlite_rebuilds: true,
+                    coalesce_sqlite_rebuilds: args.emit_alembic.is_none(),
                     include_extensions: true,
                     compare_comments: pool.kind() == DatabaseKind::Postgresql,
                     ..DiffOptions::default()
@@ -699,8 +711,31 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
 
         let mut emitted_alembic_path = None;
         if let Some(ref py_path) = args.emit_alembic {
+            // For SQLite Alembic scripts, re-diff without coalescing SqliteRebuildTable so
+            // individual `batch_alter_table` operations are emitted instead of `# [NOTE]` comments.
+            let alembic_plan = if pool.kind() == DatabaseKind::Sqlite
+                && render_plan
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op, SchemaOp::SqliteRebuildTable { .. }))
+            {
+                let live_ir = introspect_live_schema_ir(&pool, true, None).await?;
+                diff_schemas(
+                    &live_ir,
+                    &plan.effective_target_ir,
+                    &DiffOptions {
+                        dialect: Some(DatabaseKind::Sqlite),
+                        coalesce_sqlite_rebuilds: false,
+                        include_extensions: true,
+                        compare_comments: false,
+                        ..DiffOptions::default()
+                    },
+                )
+            } else {
+                render_plan
+            };
             let rendered = render_alembic_migration_script(
-                &render_plan,
+                &alembic_plan,
                 &render_audit,
                 &AlembicRenderOptions {
                     revision: plan.target_revision.clone(),
@@ -750,7 +785,10 @@ async fn handle_upgrade(ctx: &AppContext, args: DatabaseUpgradeArgs) -> Result<(
         return Ok(());
     }
 
-    if plan.risk_audit.has_blocking_risks && !args.allow_destructive {
+    if plan.strategy != UpgradeStrategy::DelegateAlembic
+        && plan.risk_audit.has_blocking_risks
+        && !args.allow_destructive
+    {
         if ctx.ui.format() == OutputFormat::Human {
             render_risk_findings_human(&ctx.ui, &plan.risk_audit);
         }
@@ -1361,8 +1399,6 @@ async fn handle_stamp(ctx: &AppContext, args: DatabaseStampArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cli::GlobalOpts;
-    use crate::db::schema::migrations::upgrade_database_schema;
-    use crate::db::transfer::migrate_database_contents;
     use sqlx::Row;
     use tempfile::tempdir;
 
@@ -1488,7 +1524,14 @@ mod tests {
                     .unwrap(),
             )
         };
-        upgrade_database_schema(&sqlite_pool).await.unwrap();
+        crate::db::schema::execute_hybrid_upgrade(
+            &sqlite_pool,
+            None,
+            &builtin_schema_ir(false),
+            &HybridUpgradeOptions::default(),
+        )
+        .await
+        .unwrap();
 
         if let Some(url) = mysql_url {
             let mysql_pool = DbPool::Mysql(
@@ -1504,10 +1547,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let summary = migrate_database_contents(&sqlite_pool, &mysql_pool, |_| {})
+            let summary = migrate_database_contents_with_ir(&sqlite_pool, &mysql_pool, None, |_| {})
                 .await
                 .expect("sqlite -> mysql migration");
-            assert_eq!(summary.table_count, 40);
+            assert_eq!(summary.table_count, 35);
             mysql_pool.close().await;
         }
 
@@ -1525,10 +1568,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let summary = migrate_database_contents(&sqlite_pool, &pg_pool, |_| {})
+            let summary = migrate_database_contents_with_ir(&sqlite_pool, &pg_pool, None, |_| {})
                 .await
                 .expect("sqlite -> postgres migration");
-            assert_eq!(summary.table_count, 40);
+            assert_eq!(summary.table_count, 35);
             pg_pool.close().await;
         }
 
@@ -1553,9 +1596,16 @@ mod tests {
         let ctx = make_test_ctx(dir.path());
         let paths = ctx.resolve_paths().unwrap();
 
-        // 1. Bootstrap built-in DB at `e952c02c1454`.
+        // 1. Bootstrap built-in DB at HEAD (`a66108639ed7`).
         let pool = ctx.connect_db(&paths).await.unwrap();
-        upgrade_database_schema(&pool).await.unwrap();
+        crate::db::schema::execute_hybrid_upgrade(
+            &pool,
+            None,
+            &builtin_schema_ir(false),
+            &HybridUpgradeOptions::default(),
+        )
+        .await
+        .unwrap();
         pool.close().await;
 
         // 2. Write a target `schema.ir.json` evolving `users` with an additive nullable `bio` column.

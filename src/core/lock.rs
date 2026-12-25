@@ -66,8 +66,11 @@ impl RuntimeLock {
         if !lock_path.exists() {
             return false;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-            return false;
+        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return true,
+            Err(_) => return false,
         };
         match file.try_lock() {
             Ok(()) => {

@@ -27,7 +27,6 @@ pub(crate) const TRANSACTION_PREFIXES: &[&str] =
     &[".cfms-extension-stage-", ".cfms-extension-rollback-"];
 
 /// Open-world representation of `[extension]` inside `manifest.toml`.
-/// Unknown fields introduced by newer CFMS versions are captured in `extra`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtensionMeta {
     #[serde(default)]
@@ -41,11 +40,7 @@ pub struct ExtensionMeta {
     #[serde(default)]
     pub license: String,
     #[serde(default)]
-    pub homepage: Option<String>,
-    #[serde(default)]
     pub authors: Vec<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// Open-world representation of `[compatibility]` inside `manifest.toml`.
@@ -55,8 +50,6 @@ pub struct ExtensionCompatibility {
     pub minimum_server_version: Option<String>,
     #[serde(default)]
     pub maximum_server_version: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// Open-world representation of `[dependencies]` inside `manifest.toml` (Manifest v3+).
@@ -64,8 +57,6 @@ pub struct ExtensionCompatibility {
 pub struct ExtensionDependencies {
     #[serde(default)]
     pub extensions: BTreeMap<String, String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// Open-world representation of an extension's `manifest.toml`.

@@ -68,7 +68,7 @@ pub fn analyze_release_alembic(code_root: &Path) -> Result<AlembicDirectoryAnaly
 
 /// Return true if `ancestor` equals `descendant` or precedes `descendant` along `down_revisions`.
 #[must_use]
-pub fn is_revision_ancestor(
+pub(crate) fn is_revision_ancestor(
     dag: &AlembicDirectoryAnalysis,
     ancestor: &str,
     descendant: &str,
@@ -97,7 +97,7 @@ pub fn is_revision_ancestor(
 
 /// Connect to the configured database ONLY if a non-empty / existing SQLite file (or MySQL/Postgres)
 /// is already present, returning `Ok(None)` when SQLite file does not yet exist on disk.
-pub async fn connect_existing_db_non_creating(
+pub(crate) async fn connect_existing_db_non_creating(
     paths: &WorkspacePaths,
     db_cfg: &DatabaseSectionConfig,
 ) -> Result<Option<DbPool>> {
@@ -156,12 +156,20 @@ pub async fn preflight_upgrade_database(
         })?;
 
     let dialect = pool.kind();
-    let live_rev = pool.current_revision().await?.ok_or_else(|| {
-        CfmsError::SchemaDrift(
-            "Live database has no `alembic_version` revision; run `cfms-ctl database upgrade` or `stamp` first"
-                .to_string(),
-        )
-    })?;
+    let live_rev = match pool.current_revision().await {
+        Ok(Some(rev)) => rev,
+        Ok(None) => {
+            pool.close().await;
+            return Err(CfmsError::SchemaDrift(
+                "Live database has no `alembic_version` revision; run `cfms-ctl database upgrade` or `stamp` first"
+                    .to_string(),
+            ));
+        }
+        Err(err) => {
+            pool.close().await;
+            return Err(err);
+        }
+    };
 
     if live_rev != source_head {
         pool.close().await;
@@ -218,23 +226,30 @@ pub async fn preflight_upgrade_database(
             dry_run: true,
             ..Default::default()
         };
-        if let Ok(plan) = plan_hybrid_upgrade(&pool, Some(&staged_paths), &target_ir, &opts).await {
-            strategy = Some(plan.strategy);
-            if plan.strategy == UpgradeStrategy::DelegateAlembic {
-                // When data-DML scripts trigger Alembic delegation, native DDL diff ops
-                // will not be executed; surface only the Alembic-delegation notice.
-                for f in &plan.risk_audit.findings {
-                    if f.code == "CFMS-MIG-008" {
-                        warnings.push(format!(
-                            "[{}] {} (database upgrade will run via Alembic)",
-                            f.level, f.summary
-                        ));
+        match plan_hybrid_upgrade(&pool, Some(&staged_paths), &target_ir, &opts).await {
+            Ok(plan) => {
+                strategy = Some(plan.strategy);
+                if plan.strategy == UpgradeStrategy::DelegateAlembic {
+                    // When data-DML scripts trigger Alembic delegation, native DDL diff ops
+                    // will not be executed; surface only the Alembic-delegation notice.
+                    for f in &plan.risk_audit.findings {
+                        if f.code == "CFMS-MIG-008" {
+                            warnings.push(format!(
+                                "[{}] {} (database upgrade will run via Alembic)",
+                                f.level, f.summary
+                            ));
+                        }
+                    }
+                } else {
+                    for f in &plan.risk_audit.findings {
+                        warnings.push(format!("[{}] {}", f.level, f.summary));
                     }
                 }
-            } else {
-                for f in &plan.risk_audit.findings {
-                    warnings.push(format!("[{}] {}", f.level, f.summary));
-                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Database upgrade preflight planning could not compute a full diff plan: {err}"
+                ));
             }
         }
     }
@@ -476,8 +491,20 @@ pub async fn execute_deployment_db_upgrade(
         dry_run: false,
         ..Default::default()
     };
-    let outcome = execute_hybrid_upgrade(&pool, Some(paths), &target_ir, &opts).await?;
-    let verified_rev = pool.current_revision().await?.unwrap_or(outcome.current_revision);
+    let outcome = match execute_hybrid_upgrade(&pool, Some(paths), &target_ir, &opts).await {
+        Ok(o) => o,
+        Err(err) => {
+            pool.close().await;
+            return Err(err);
+        }
+    };
+    let verified_rev = match pool.current_revision().await {
+        Ok(rev) => rev.unwrap_or(outcome.current_revision),
+        Err(err) => {
+            pool.close().await;
+            return Err(err);
+        }
+    };
     pool.close().await;
 
     if verified_rev != expected_target_head {
@@ -490,7 +517,7 @@ pub async fn execute_deployment_db_upgrade(
 
 /// Internal helper: execute Alembic downgrade against active target code ONLY when aborting an
 /// unfinished upgrade transaction (`cfms-ctl deployment resume --rollback`).
-pub async fn execute_deployment_db_downgrade(
+pub(crate) async fn execute_deployment_db_downgrade(
     ctx: &AppContext,
     paths: &WorkspacePaths,
     target_head: &str,

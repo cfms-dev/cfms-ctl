@@ -19,10 +19,10 @@ use crate::db::schema::ir::{ExtractionSource, SchemaIr};
 use crate::db::schema::static_ast::{analyze_alembic_directory, extract_static_schema_ir};
 
 /// Embedded read-only Python SQLAlchemy metadata probe.
-pub const EXTRACT_METADATA_PY: &str = include_str!("probes/extract_metadata.py");
+const EXTRACT_METADATA_PY: &str = include_str!("probes/extract_metadata.py");
 
 /// Default SQLAlchemy metadata entrypoint for CFMS servers.
-pub const DEFAULT_MODELS_TARGET: &str = "include.database.session:Base";
+const DEFAULT_MODELS_TARGET: &str = "include.database.session:Base";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -327,7 +327,7 @@ pub async fn extract_code_schema_ir(
 mod tests {
     use super::*;
     use crate::db::DatabaseKind;
-    use crate::db::schema::CanonicalType;
+    use crate::db::schema::ir::CanonicalType;
     use crate::db::schema::ddl::builtin_schema_ir;
     use crate::db::schema::diff::{DiffOptions, SchemaOp, diff_schemas};
 

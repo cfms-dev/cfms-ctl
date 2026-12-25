@@ -13,7 +13,7 @@ use crate::core::error::{CfmsError, Result};
 use crate::core::paths::{AlembicPaths, WorkspacePaths};
 use crate::db::backend::{DatabaseKind, DbPool, ServerCompatibility};
 use crate::db::schema::ddl::{
-    builtin_schema_ir, create_head_schema, execute_ddl_statements, set_alembic_version, table_def,
+    builtin_schema_ir, execute_ddl_statements, set_alembic_version, table_def,
 };
 use crate::db::schema::diff::{DiffOptions, SchemaDiffPlan, SchemaOp, diff_schemas};
 use crate::db::schema::inspector::{SchemaDriftReport, SchemaInspector};
@@ -27,136 +27,6 @@ use crate::db::schema::rename::RenameConfig;
 use crate::db::schema::render::{compile_full_schema_ddl, compile_op_to_sql_statements};
 use crate::db::schema::risk::{RiskAuditReport, audit_diff_plan, run_live_preflight_checks};
 use crate::db::schema::static_ast::{PendingAlembicAnalysis, analyze_alembic_directory};
-
-/// Result produced by [`upgrade_database_schema`].
-#[derive(Debug, Clone, Serialize)]
-pub struct SchemaUpgradeOutcome {
-    pub dialect: DatabaseKind,
-    pub previous_revision: Option<String>,
-    pub current_revision: String,
-    pub bootstrapped: bool,
-    pub applied_revisions: Vec<String>,
-    pub warnings: Vec<String>,
-}
-
-/// Inspect the target database and either bootstrap an empty database to HEAD (`a66108639ed7`)
-/// or execute the remaining linear upgrade steps to HEAD.
-pub async fn upgrade_database_schema(pool: &DbPool) -> Result<SchemaUpgradeOutcome> {
-    let compatibility = pool.validate_server_compatibility().await?;
-    let report = SchemaInspector::inspect(pool).await?;
-
-    if report.is_empty_database {
-        create_head_schema(pool, false).await?;
-        set_alembic_version(pool, LATEST_SCHEMA_REVISION).await?;
-        return Ok(SchemaUpgradeOutcome {
-            dialect: pool.kind(),
-            previous_revision: None,
-            current_revision: LATEST_SCHEMA_REVISION.to_string(),
-            bootstrapped: true,
-            applied_revisions: vec![LATEST_SCHEMA_REVISION.to_string()],
-            warnings: compatibility.warnings,
-        });
-    }
-
-    let Some(ref current_rev) = report.current_revision else {
-        return Err(CfmsError::SchemaDrift(
-            "Database contains application tables without an alembic_version revision; refusing to guess a migration revision".to_string(),
-        ));
-    };
-
-    if !is_known_revision(current_rev) {
-        return Err(CfmsError::SchemaDrift(format!(
-            "Revision '{current_rev}' is not supported by this cfms-ctl release"
-        )));
-    }
-
-    if current_rev == LATEST_SCHEMA_REVISION {
-        if !report.missing_tables.is_empty() {
-            return Err(CfmsError::SchemaDrift(format!(
-                "Database is stamped at HEAD ({LATEST_SCHEMA_REVISION}) but is missing core tables: {}",
-                report.missing_tables.join(", ")
-            )));
-        }
-        return Ok(SchemaUpgradeOutcome {
-            dialect: pool.kind(),
-            previous_revision: Some(current_rev.clone()),
-            current_revision: LATEST_SCHEMA_REVISION.to_string(),
-            bootstrapped: false,
-            applied_revisions: Vec::new(),
-            warnings: compatibility.warnings,
-        });
-    }
-
-    let pending = revisions_after(current_rev).ok_or_else(|| {
-        CfmsError::SchemaDrift(format!("Unable to resolve upgrade path from '{current_rev}'"))
-    })?;
-
-    let mut applied = Vec::with_capacity(pending.len());
-    for rev in pending {
-        apply_revision_step(pool, rev.id).await?;
-        set_alembic_version(pool, rev.id).await?;
-        applied.push(rev.id.to_string());
-    }
-
-    let final_report = SchemaInspector::inspect(pool).await?;
-    if !final_report.healthy {
-        return Err(CfmsError::SchemaDrift(format!(
-            "Database upgrade reached '{}' but schema inspection still reports drift (missing: {:?})",
-            LATEST_SCHEMA_REVISION, final_report.missing_tables
-        )));
-    }
-
-    Ok(SchemaUpgradeOutcome {
-        dialect: pool.kind(),
-        previous_revision: Some(current_rev.clone()),
-        current_revision: LATEST_SCHEMA_REVISION.to_string(),
-        bootstrapped: false,
-        applied_revisions: applied,
-        warnings: compatibility.warnings,
-    })
-}
-
-/// Preview what [`upgrade_database_schema`] would do without mutating the database.
-pub async fn inspect_upgrade_plan(
-    pool: &DbPool,
-) -> Result<(SchemaDriftReport, ServerCompatibility, Vec<String>)> {
-    let compatibility = pool.validate_server_compatibility().await?;
-    let report = SchemaInspector::inspect(pool).await?;
-
-    if report.is_empty_database {
-        return Ok((
-            report,
-            compatibility,
-            vec![LATEST_SCHEMA_REVISION.to_string()],
-        ));
-    }
-
-    let Some(ref current_rev) = report.current_revision else {
-        return Err(CfmsError::SchemaDrift(
-            "Database contains application tables without an alembic_version revision; refusing to guess a migration revision".to_string(),
-        ));
-    };
-
-    if !is_known_revision(current_rev) {
-        return Err(CfmsError::SchemaDrift(format!(
-            "Revision '{current_rev}' is not supported by this cfms-ctl release"
-        )));
-    }
-
-    if current_rev == LATEST_SCHEMA_REVISION && !report.missing_tables.is_empty() {
-        return Err(CfmsError::SchemaDrift(format!(
-            "Database is stamped at HEAD ({LATEST_SCHEMA_REVISION}) but is missing core tables: {}",
-            report.missing_tables.join(", ")
-        )));
-    }
-
-    let pending: Vec<String> = revisions_after(current_rev)
-        .unwrap_or(&[])
-        .iter()
-        .map(|r| r.id.to_string())
-        .collect();
-    Ok((report, compatibility, pending))
-}
 
 /// Strategy selected by the hybrid schema upgrade planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -388,7 +258,7 @@ pub async fn plan_hybrid_upgrade(
         warnings.extend(dag.warnings.clone());
     }
 
-    let drift = SchemaInspector::inspect_against_ir(pool, target_ir).await?;
+    let (drift, live_ir_opt) = SchemaInspector::inspect_against_ir_with_live(pool, target_ir).await?;
 
     if drift.is_empty_database {
         let effective_target = filter_target_ir(target_ir, None, opts.include_extensions);
@@ -470,12 +340,17 @@ pub async fn plan_hybrid_upgrade(
         });
     }
 
-    let ownership_hints: BTreeMap<String, TableOwnership> = target_ir
-        .tables
-        .iter()
-        .map(|(k, t)| (k.clone(), t.ownership.clone()))
-        .collect();
-    let live_ir = introspect_live_schema_ir(pool, true, Some(&ownership_hints)).await?;
+    let live_ir = match live_ir_opt {
+        Some(ir) => ir,
+        None => {
+            let ownership_hints: BTreeMap<String, TableOwnership> = target_ir
+                .tables
+                .iter()
+                .map(|(k, t)| (k.clone(), t.ownership.clone()))
+                .collect();
+            introspect_live_schema_ir(pool, true, Some(&ownership_hints)).await?
+        }
+    };
     let live_table_names: HashSet<String> = live_ir.tables.keys().cloned().collect();
     let effective_target =
         filter_target_ir(target_ir, Some(&live_table_names), opts.include_extensions);
@@ -1049,16 +924,8 @@ async fn apply_revision_step(pool: &DbPool, revision: &str) -> Result<()> {
 // Shared Low-Level Helpers
 // ============================================================================
 
-fn now_unix_seconds() -> f64 {
-    crate::core::time::now_unix_seconds()
-}
-
 async fn has_column(pool: &DbPool, table: &str, col: &str) -> Result<bool> {
     Ok(pool.list_table_columns(table).await?.iter().any(|c| c == col))
-}
-
-async fn has_table(pool: &DbPool, table: &str) -> Result<bool> {
-    Ok(pool.list_tables().await?.iter().any(|t| t == table))
 }
 
 async fn has_index(pool: &DbPool, table: &str, index_name: &str) -> Result<bool> {
@@ -1241,44 +1108,20 @@ async fn grant_sysop_permissions(
             continue;
         }
 
-        let inserted_id: i64 = match pool {
+        let now = crate::core::time::now_unix_seconds();
+        match pool {
             DbPool::Sqlite(p) => {
+                let mut tx = p.begin().await?;
                 let res = sqlx::query(
                     "INSERT INTO group_permissions (group_name, permission, granted, start_time, end_time) VALUES (?, ?, 1, 0.0, NULL)",
                 )
                 .bind("sysop")
                 .bind(perm)
-                .execute(p)
+                .execute(&mut *tx)
                 .await?;
-                res.last_insert_rowid()
-            }
-            DbPool::Mysql(p) => {
-                let res = sqlx::query(
-                    "INSERT INTO group_permissions (group_name, permission, granted, start_time, end_time) VALUES (?, ?, true, 0.0, NULL)",
-                )
-                .bind("sysop")
-                .bind(perm)
-                .execute(p)
-                .await?;
-                i64::try_from(res.last_insert_id()).unwrap_or(0)
-            }
-            DbPool::Postgres(p) => {
-                let id: i32 = sqlx::query_scalar(
-                    "INSERT INTO group_permissions (group_name, permission, granted, start_time, end_time) VALUES ($1, $2, true, 0.0, NULL) RETURNING id",
-                )
-                .bind("sysop")
-                .bind(perm)
-                .fetch_one(p)
-                .await?;
-                i64::from(id)
-            }
-        };
-
-        if let Some(owner) = owner_tag {
-            let payload = serde_json::json!({ "group_permission_id": inserted_id });
-            let now = now_unix_seconds();
-            match pool {
-                DbPool::Sqlite(p) => {
+                let inserted_id = res.last_insert_rowid();
+                if let Some(owner) = owner_tag {
+                    let payload = serde_json::json!({ "group_permission_id": inserted_id });
                     sqlx::query(
                         "INSERT INTO system_states (owner, state_key, schema_version, revision, payload, updated_at) VALUES (?, ?, 2, 1, ?, ?)",
                     )
@@ -1286,10 +1129,23 @@ async fn grant_sysop_permissions(
                     .bind(perm)
                     .bind(payload.to_string())
                     .bind(now)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
                 }
-                DbPool::Mysql(p) => {
+                tx.commit().await?;
+            }
+            DbPool::Mysql(p) => {
+                let mut tx = p.begin().await?;
+                let res = sqlx::query(
+                    "INSERT INTO group_permissions (group_name, permission, granted, start_time, end_time) VALUES (?, ?, true, 0.0, NULL)",
+                )
+                .bind("sysop")
+                .bind(perm)
+                .execute(&mut *tx)
+                .await?;
+                let inserted_id = i64::try_from(res.last_insert_id()).unwrap_or(0);
+                if let Some(owner) = owner_tag {
+                    let payload = serde_json::json!({ "group_permission_id": inserted_id });
                     sqlx::query(
                         "INSERT INTO system_states (owner, state_key, schema_version, revision, payload, updated_at) VALUES (?, ?, 2, 1, ?, ?)",
                     )
@@ -1297,10 +1153,23 @@ async fn grant_sysop_permissions(
                     .bind(perm)
                     .bind(&payload)
                     .bind(now)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
                 }
-                DbPool::Postgres(p) => {
+                tx.commit().await?;
+            }
+            DbPool::Postgres(p) => {
+                let mut tx = p.begin().await?;
+                let id: i32 = sqlx::query_scalar(
+                    "INSERT INTO group_permissions (group_name, permission, granted, start_time, end_time) VALUES ($1, $2, true, 0.0, NULL) RETURNING id",
+                )
+                .bind("sysop")
+                .bind(perm)
+                .fetch_one(&mut *tx)
+                .await?;
+                let inserted_id = i64::from(id);
+                if let Some(owner) = owner_tag {
+                    let payload = serde_json::json!({ "group_permission_id": inserted_id });
                     sqlx::query(
                         "INSERT INTO system_states (owner, state_key, schema_version, revision, payload, updated_at) VALUES ($1, $2, 2, 1, $3, $4)",
                     )
@@ -1308,9 +1177,10 @@ async fn grant_sysop_permissions(
                     .bind(perm)
                     .bind(&payload)
                     .bind(now)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
                 }
+                tx.commit().await?;
             }
         }
     }
@@ -1361,15 +1231,16 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     ];
 
     let kind = pool.kind();
+    let mut existing_tables: HashSet<String> = pool.list_tables().await?.into_iter().collect();
 
     // 1. Detach and drop `nodes.access_rule_set_id` before dropping `compiled_access_rule_sets`.
-    if has_table(pool, "nodes").await? && has_column(pool, "nodes", "access_rule_set_id").await? {
+    if existing_tables.contains("nodes") && has_column(pool, "nodes", "access_rule_set_id").await? {
         execute_ddl_statements(
             pool,
             &["UPDATE nodes SET access_rule_set_id = NULL".to_string()],
         )
         .await?;
-        if has_table(pool, "compiled_access_rule_sets").await? {
+        if existing_tables.contains("compiled_access_rule_sets") {
             execute_ddl_statements(
                 pool,
                 &["DELETE FROM compiled_access_rule_sets".to_string()],
@@ -1429,10 +1300,11 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     // 2. Create CEP-0002 DACL tables in parent -> child order.
     let mut create_stmts = Vec::new();
     for tbl_name in ["dacl_rules", "dacl_rule_clauses", "dacl_rule_atoms"] {
-        if !has_table(pool, tbl_name).await? {
+        if !existing_tables.contains(tbl_name) {
             let def = table_def(tbl_name).expect("cacl table def");
             create_stmts.push(def.compile_create_table(kind));
             create_stmts.extend(def.compile_create_indexes(kind));
+            existing_tables.insert(tbl_name.to_string());
         }
     }
     if !create_stmts.is_empty() {
@@ -1442,8 +1314,9 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     // 3. Drop legacy access-rule and userblock tables in child -> parent order.
     let mut drop_stmts = Vec::new();
     for legacy_tbl in LEGACY_DROP_ORDER {
-        if has_table(pool, legacy_tbl).await? {
+        if existing_tables.contains(*legacy_tbl) {
             drop_stmts.push(format!("DROP TABLE IF EXISTS {legacy_tbl}"));
+            existing_tables.remove(*legacy_tbl);
         }
     }
     if !drop_stmts.is_empty() {
@@ -1451,10 +1324,10 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     }
 
     // 4. Seed default root `/` DACL rules when root node exists and has no DACL rules yet.
-    seed_default_root_dacl(pool).await?;
+    seed_default_root_dacl(pool, &existing_tables).await?;
 
     // 5. Remove obsolete recursive-check option row if `options` exists.
-    if has_table(pool, "options").await? {
+    if existing_tables.contains("options") {
         let del_opt_sql = "DELETE FROM options WHERE namespace = 'access' AND option_key = 'enable_access_recursive_check'";
         execute_ddl_statements(pool, &[del_opt_sql.to_string()]).await?;
     }
@@ -1463,16 +1336,16 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     let quoted_perms: Vec<String> = REMOVED_PERMISSIONS.iter().map(|p| format!("'{p}'")).collect();
     let in_clause = quoted_perms.join(", ");
     for perm_tbl in ["group_permissions", "user_permissions"] {
-        if has_table(pool, perm_tbl).await? {
+        if existing_tables.contains(perm_tbl) {
             let sql = format!("DELETE FROM {perm_tbl} WHERE permission IN ({in_clause})");
             execute_ddl_statements(pool, &[sql]).await?;
         }
     }
 
     // 7. Grant new CEP-0002 capabilities to `sysop` with migration ownership markers.
-    if has_table(pool, "user_groups").await?
-        && has_table(pool, "group_permissions").await?
-        && has_table(pool, "system_states").await?
+    if existing_tables.contains("user_groups")
+        && existing_tables.contains("group_permissions")
+        && existing_tables.contains("system_states")
     {
         grant_sysop_permissions(
             pool,
@@ -1485,11 +1358,11 @@ async fn step_a66108639ed7(pool: &DbPool) -> Result<()> {
     Ok(())
 }
 
-async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
+async fn seed_default_root_dacl(pool: &DbPool, existing_tables: &HashSet<String>) -> Result<()> {
     const PRESET_READ_MASK: i64 = 1043; // TRAVERSE | LIST_DIRECTORY | READ_CONTENT | READ_METADATA
     const DEFAULT_SYSOP_ALL_OPS_MASK: i64 = 2_097_151; // All 21 CEP-0002 v1 AtomicOps (bits 0..20)
 
-    if !has_table(pool, "nodes").await? || !has_table(pool, "dacl_rules").await? {
+    if !existing_tables.contains("nodes") || !existing_tables.contains("dacl_rules") {
         return Ok(());
     }
 
@@ -1516,25 +1389,16 @@ async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
 
     let existing_rules: i64 = match pool {
         DbPool::Sqlite(p) => {
-            sqlx::query("UPDATE nodes SET inherit = 0 WHERE id = '/'")
-                .execute(p)
-                .await?;
             sqlx::query_scalar("SELECT COUNT(*) FROM dacl_rules WHERE node_id = '/'")
                 .fetch_one(p)
                 .await?
         }
         DbPool::Mysql(p) => {
-            sqlx::query("UPDATE nodes SET inherit = false WHERE id = '/'")
-                .execute(p)
-                .await?;
             sqlx::query_scalar("SELECT COUNT(*) FROM dacl_rules WHERE node_id = '/'")
                 .fetch_one(p)
                 .await?
         }
         DbPool::Postgres(p) => {
-            sqlx::query("UPDATE nodes SET inherit = false WHERE id = '/'")
-                .execute(p)
-                .await?;
             sqlx::query_scalar("SELECT COUNT(*) FROM dacl_rules WHERE node_id = '/'")
                 .fetch_one(p)
                 .await?
@@ -1547,6 +1411,9 @@ async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
     match pool {
         DbPool::Sqlite(p) => {
             let mut tx = p.begin().await?;
+            sqlx::query("UPDATE nodes SET inherit = 0 WHERE id = '/'")
+                .execute(&mut *tx)
+                .await?;
             let read_rule_id = sqlx::query(
                 "INSERT INTO dacl_rules (node_id, effect, permission_mask, scope, valid_from, valid_until, remark) \
                  VALUES ('/', 'allow', ?, 'all', NULL, NULL, 'Default read access for authenticated users')",
@@ -1583,6 +1450,9 @@ async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
         }
         DbPool::Mysql(p) => {
             let mut tx = p.begin().await?;
+            sqlx::query("UPDATE nodes SET inherit = false WHERE id = '/'")
+                .execute(&mut *tx)
+                .await?;
             let read_rule_id = i64::try_from(
                 sqlx::query(
                     "INSERT INTO dacl_rules (node_id, effect, permission_mask, scope, valid_from, valid_until, remark) \
@@ -1628,6 +1498,9 @@ async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
         }
         DbPool::Postgres(p) => {
             let mut tx = p.begin().await?;
+            sqlx::query("UPDATE nodes SET inherit = false WHERE id = '/'")
+                .execute(&mut *tx)
+                .await?;
             let read_rule_id: i64 = sqlx::query_scalar(
                 "INSERT INTO dacl_rules (node_id, effect, permission_mask, scope, valid_from, valid_until, remark) \
                  VALUES ('/', 'allow', $1, 'all', NULL, NULL, 'Default read access for authenticated users') RETURNING id",
@@ -1669,6 +1542,7 @@ async fn seed_default_root_dacl(pool: &DbPool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::schema::ddl::create_head_schema;
     use crate::db::schema::registry::ROOT_SCHEMA_REVISION;
     use sqlx::sqlite::SqlitePoolOptions;
     use tempfile::tempdir;
@@ -1687,11 +1561,16 @@ mod tests {
     async fn empty_database_bootstraps_to_head_and_is_idempotent() {
         let dir = tempdir().unwrap();
         let pool = open_sqlite_test_pool(&dir.path().join("empty.db")).await;
+        let target_ir = builtin_schema_ir(false);
+        let opts = HybridUpgradeOptions::default();
 
-        let (_, _, pending) = inspect_upgrade_plan(&pool).await.unwrap();
-        assert_eq!(pending, vec![LATEST_SCHEMA_REVISION.to_string()]);
+        let plan = plan_hybrid_upgrade(&pool, None, &target_ir, &opts).await.unwrap();
+        assert_eq!(plan.strategy, UpgradeStrategy::BootstrapTarget);
+        assert_eq!(plan.historical_steps, vec![LATEST_SCHEMA_REVISION.to_string()]);
 
-        let first = upgrade_database_schema(&pool).await.unwrap();
+        let first = execute_hybrid_upgrade_with_plan(&pool, None, plan, &opts)
+            .await
+            .unwrap();
         assert!(first.bootstrapped);
         assert!(first.previous_revision.is_none());
         assert_eq!(first.current_revision, LATEST_SCHEMA_REVISION);
@@ -1700,8 +1579,11 @@ mod tests {
         assert!(inspector.healthy);
         assert_eq!(inspector.present_core_tables, 35);
 
-        let second = upgrade_database_schema(&pool).await.unwrap();
+        let second = execute_hybrid_upgrade(&pool, None, &target_ir, &opts)
+            .await
+            .unwrap();
         assert!(!second.bootstrapped);
+        assert_eq!(second.strategy, UpgradeStrategy::AlreadyAtTarget);
         assert!(second.applied_revisions.is_empty());
         assert_eq!(
             second.previous_revision.as_deref(),
@@ -1712,9 +1594,12 @@ mod tests {
     #[tokio::test]
     async fn unversioned_non_empty_and_unknown_revisions_are_rejected() {
         let dir = tempdir().unwrap();
+        let target_ir = builtin_schema_ir(false);
+        let opts = HybridUpgradeOptions::default();
+
         let unversioned = open_sqlite_test_pool(&dir.path().join("unversioned.db")).await;
         create_head_schema(&unversioned, false).await.unwrap();
-        let err = upgrade_database_schema(&unversioned)
+        let err = execute_hybrid_upgrade(&unversioned, None, &target_ir, &opts)
             .await
             .expect_err("unversioned non-empty DB must be rejected");
         assert!(err.to_string().contains("without an alembic_version"));
@@ -1722,10 +1607,10 @@ mod tests {
         let unknown = open_sqlite_test_pool(&dir.path().join("unknown.db")).await;
         create_head_schema(&unknown, false).await.unwrap();
         set_alembic_version(&unknown, "deadbeef1234").await.unwrap();
-        let err = upgrade_database_schema(&unknown)
+        let err = stamp_database_revision(&unknown, None, "deadbeef1234", false)
             .await
-            .expect_err("unknown revision must be rejected");
-        assert!(err.to_string().contains("not supported"));
+            .expect_err("unknown revision stamp must be rejected");
+        assert!(err.to_string().contains("deadbeef1234"));
     }
 
     #[tokio::test]
@@ -1976,9 +1861,14 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = upgrade_database_schema(&pool)
-            .await
-            .expect("upgrade from 0.14.0 e952c02c1454 to a66108639ed7");
+        let outcome = execute_hybrid_upgrade(
+            &pool,
+            None,
+            &builtin_schema_ir(false),
+            &HybridUpgradeOptions::default(),
+        )
+        .await
+        .expect("upgrade from 0.14.0 e952c02c1454 to a66108639ed7");
         assert!(!outcome.bootstrapped);
         assert_eq!(outcome.previous_revision.as_deref(), Some("e952c02c1454"));
         assert_eq!(outcome.current_revision, LATEST_SCHEMA_REVISION);

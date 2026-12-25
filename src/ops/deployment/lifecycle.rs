@@ -14,7 +14,7 @@ use crate::cli::deployment::{
     DeploymentVerifyArgs, LocalChecksumArgs,
 };
 use crate::core::{
-    CfmsError, ConfigDocument, Result, RuntimeLock, WorkspacePaths, atomic_write,
+    CfmsError, ConfigDocument, Result, RuntimeLock, ServerLockGuard, WorkspacePaths, atomic_write,
     ensure_safe_directory_chain,
 };
 use crate::db::schema::analyze_alembic_directory;
@@ -49,11 +49,11 @@ use super::online::{
 use super::repository::{
     PruneSelector, apply_swap_with_journal, auto_prune_versions_keep_limit,
     clear_transaction_artifacts, compute_delta_counts, copy_file_atomic_with_retry, execute_prune,
-    inspect_active_release, list_stored_releases, load_settings, load_transaction, plan_prune,
-    remove_stored_release_dir, requirements_lock_path, resolve_stored_release,
-    restore_snapshot_config, rollback_swap_journal, save_settings, save_transaction,
-    snapshot_active_release, staging_dir, sync_persisted_requirements_lock, tx_root_dir,
-    validate_target_manifest_paths, versions_dir,
+    inspect_active_release, list_stored_releases, list_stored_releases_with_options, load_settings,
+    load_transaction, plan_prune, remove_stored_release_dir, requirements_lock_path,
+    resolve_stored_release, restore_snapshot_config, rollback_swap_journal, save_settings,
+    save_transaction, snapshot_active_release, staging_dir, sync_persisted_requirements_lock,
+    tx_root_dir, validate_target_manifest_paths, versions_dir,
 };
 
 fn ensure_confirmed(ctx: &AppContext, prompt: &str, dry_run: bool) -> Result<()> {
@@ -157,8 +157,6 @@ pub async fn handle_status(ctx: &AppContext, args: DeploymentStatusArgs) -> Resu
     let active_summary = active_manifest.as_ref().map(|m| ReleaseManifestSummary {
         release_id: Some(m.release_id.clone()),
         version: Some(m.manifest.version.clone()),
-        schema_revision: None,
-        created_at: None,
     });
 
     let mode = if paths.project_root.join(".git").exists() {
@@ -180,11 +178,16 @@ pub async fn handle_status(ctx: &AppContext, args: DeploymentStatusArgs) -> Resu
         None
     });
 
-    let stored_releases =
-        list_stored_releases(&paths, active_id.as_deref(), args.verify).unwrap_or_else(|err| {
-            warnings.push(format!("Unable to inspect stored snapshots: {err}"));
-            Vec::new()
-        });
+    let stored_releases = list_stored_releases_with_options(
+        &paths,
+        active_id.as_deref(),
+        args.verify,
+        args.verify,
+    )
+    .unwrap_or_else(|err| {
+        warnings.push(format!("Unable to inspect stored snapshots: {err}"));
+        Vec::new()
+    });
 
     let (database_backend, database_revision, alembic_head, db_warnings) =
         inspect_status_database(ctx, &paths).await;
@@ -226,7 +229,7 @@ pub async fn handle_verify(ctx: &AppContext, args: DeploymentVerifyArgs) -> Resu
             .then(|| load_manifest_file(&paths.release_manifest_path))
             .transpose()?
             .map(|m| m.release_id);
-        match resolve_stored_release(&paths, Some(target_query), None, active_id.as_deref()) {
+        match resolve_stored_release(&paths, target_query, active_id.as_deref()) {
             Ok(handle) => {
                 reports.push(ReleaseIntegrityReport {
                     target: format!("stored:{}", handle.summary.release_id),
@@ -347,19 +350,21 @@ pub async fn run_check_with_config(
 /// Stage, verify, migrate, and atomically activate a local archive upgrade.
 pub async fn handle_upgrade(ctx: &AppContext, args: DeploymentUpgradeArgs) -> Result<()> {
     let paths = ctx.resolve_paths()?;
-    let report = run_upgrade_flow(
+    let report = run_upgrade_flow(UpgradeRequest {
         ctx,
-        &paths,
-        "upgrade",
-        &args.package,
-        &args.checksum,
-        None,
-        &args.env,
-        &args.backup,
-        args.allow_destructive,
-        args.dry_run,
-        Vec::new(),
-    )
+        paths: &paths,
+        op_label: "upgrade",
+        package_path: &args.package,
+        checksum: &args.checksum,
+        checksum_source_override: None,
+        precomputed_digest: None,
+        env_args: &args.env,
+        backup_args: &args.backup,
+        allow_destructive: args.allow_destructive,
+        dry_run: args.dry_run,
+        pre_lock: None,
+        warnings: Vec::new(),
+    })
     .await?;
     ctx.ui.render(&report);
     Ok(())
@@ -372,7 +377,7 @@ pub async fn handle_update(ctx: &AppContext, args: DeploymentUpdateArgs) -> Resu
 }
 
 /// Download and activate an official GitHub release using an explicit client configuration.
-pub async fn run_update_with_config(
+async fn run_update_with_config(
     ctx: &AppContext,
     args: DeploymentUpdateArgs,
     cfg: &OnlineClientConfig,
@@ -389,7 +394,7 @@ async fn execute_update_with_config(
 ) -> Result<DeploymentMutationReport> {
     let paths = ctx.resolve_paths()?;
     validate_workspace_layout(&paths, true)?;
-    let _pre_lock = if args.dry_run {
+    let pre_lock = if args.dry_run {
         None
     } else {
         Some(ctx.acquire_server_lock(&paths, false)?)
@@ -434,41 +439,61 @@ async fn execute_update_with_config(
     };
     let checksum_source = downloaded.checksum_source_label();
 
-    // Release `_pre_lock` cleanly right before `run_upgrade_flow` acquires its own RAII lock.
-    drop(_pre_lock);
-    run_upgrade_flow(
+    run_upgrade_flow(UpgradeRequest {
         ctx,
-        &paths,
-        "update",
-        &downloaded.package_path,
-        &checksum,
-        Some(&checksum_source),
-        &args.env,
-        &args.backup,
-        args.allow_destructive,
-        args.dry_run,
-        extra_warnings,
-    )
+        paths: &paths,
+        op_label: "update",
+        package_path: &downloaded.package_path,
+        checksum: &checksum,
+        checksum_source_override: Some(&checksum_source),
+        precomputed_digest: Some((downloaded.sha256.as_str(), downloaded.size_bytes)),
+        env_args: &args.env,
+        backup_args: &args.backup,
+        allow_destructive: args.allow_destructive,
+        dry_run: args.dry_run,
+        pre_lock,
+        warnings: extra_warnings,
+    })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_upgrade_flow(
-    ctx: &AppContext,
-    paths: &WorkspacePaths,
-    op_label: &str,
-    package_path: &Path,
-    checksum: &LocalChecksumArgs,
-    checksum_source_override: Option<&str>,
-    env_args: &crate::cli::deployment::DeploymentEnvArgs,
-    backup_args: &crate::cli::deployment::SafetyBackupArgs,
+struct UpgradeRequest<'a> {
+    ctx: &'a AppContext,
+    paths: &'a WorkspacePaths,
+    op_label: &'a str,
+    package_path: &'a Path,
+    checksum: &'a LocalChecksumArgs,
+    checksum_source_override: Option<&'a str>,
+    precomputed_digest: Option<(&'a str, u64)>,
+    env_args: &'a crate::cli::deployment::DeploymentEnvArgs,
+    backup_args: &'a crate::cli::deployment::SafetyBackupArgs,
     allow_destructive: bool,
     dry_run: bool,
-    mut warnings: Vec<String>,
-) -> Result<DeploymentMutationReport> {
+    pre_lock: Option<ServerLockGuard>,
+    warnings: Vec<String>,
+}
+
+async fn run_upgrade_flow(req: UpgradeRequest<'_>) -> Result<DeploymentMutationReport> {
+    let UpgradeRequest {
+        ctx,
+        paths,
+        op_label,
+        package_path,
+        checksum,
+        checksum_source_override,
+        precomputed_digest,
+        env_args,
+        backup_args,
+        allow_destructive,
+        dry_run,
+        pre_lock,
+        mut warnings,
+    } = req;
     validate_workspace_layout(paths, true)?;
     let _lock = if dry_run {
         None
+    } else if let Some(guard) = pre_lock {
+        Some(guard)
     } else {
         Some(ctx.acquire_server_lock(paths, false)?)
     };
@@ -509,6 +534,7 @@ async fn run_upgrade_flow(
         checksum_source_override,
         checksum.checksums.as_deref(),
         staging_parent.as_deref(),
+        precomputed_digest,
     )?;
 
     let src_ver = CfmsServerVersion::parse(&source_manifest.manifest.version)?;
@@ -605,6 +631,9 @@ async fn run_upgrade_flow(
     )
     .await?;
 
+    let snapshot_preexisted = versions_dir(paths)
+        .join(&source_manifest.release_id)
+        .exists();
     snapshot_active_release(paths, &source_manifest, &current_settings)?;
 
     let tx_id = Uuid::new_v4().simple().to_string();
@@ -627,9 +656,30 @@ async fn run_upgrade_flow(
         db_checkpoint_sha256: None,
         last_error: None,
         observed_db_revision: Some(db_pre.live_revision.clone()),
+        target_extras: Some(env_plan.extras.clone()),
         step_history: vec!["snapshot-created".to_string()],
     };
     save_transaction(paths, &tx)?;
+
+    let abort_activation = |err: CfmsError, tx: &mut DeploymentTransaction| -> CfmsError {
+        match rollback_swap_journal(paths, &journal_dir) {
+            Ok(()) => {
+                let _ = clear_transaction_artifacts(paths, Some(tx));
+                if !snapshot_preexisted {
+                    let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
+                }
+                err
+            }
+            Err(rb_err) => {
+                tx.last_error = Some(format!("{err}; rollback failed: {rb_err}"));
+                let _ = save_transaction(paths, tx);
+                CfmsError::Deployment(format!(
+                    "{err}. Automatic activation rollback also failed ({rb_err}); recovery journal preserved in '{}' — run `cfms-ctl deployment resume`",
+                    paths.transaction_path().display()
+                ))
+            }
+        }
+    };
 
     let swap_counts = match apply_swap_with_journal(
         paths,
@@ -639,12 +689,7 @@ async fn run_upgrade_flow(
         &journal_dir,
     ) {
         Ok(counts) => counts,
-        Err(err) => {
-            let _ = rollback_swap_journal(paths, &journal_dir);
-            let _ = clear_transaction_artifacts(paths, Some(&tx));
-            let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
-            return Err(err);
-        }
+        Err(err) => return Err(abort_activation(err, &mut tx)),
     };
     tx.step_history.push("files-swapped".to_string());
     save_transaction(paths, &tx)?;
@@ -654,17 +699,11 @@ async fn run_upgrade_flow(
         env_args.requirements_lock.as_deref(),
         env_args.clear_requirements_lock,
     ) {
-        let _ = rollback_swap_journal(paths, &journal_dir);
-        let _ = clear_transaction_artifacts(paths, Some(&tx));
-        let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
-        return Err(err);
+        return Err(abort_activation(err, &mut tx));
     }
 
     if let Err(err) = sync_python_environment(paths, &env_plan).await {
-        let _ = rollback_swap_journal(paths, &journal_dir);
-        let _ = clear_transaction_artifacts(paths, Some(&tx));
-        let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
-        return Err(err);
+        return Err(abort_activation(err, &mut tx));
     }
 
     let (applied_cfg_changed, cfg_bak_path, apply_cfg_warnings) =
@@ -675,12 +714,7 @@ async fn run_upgrade_flow(
             true,
         ) {
             Ok(v) => v,
-            Err(err) => {
-                let _ = rollback_swap_journal(paths, &journal_dir);
-                let _ = clear_transaction_artifacts(paths, Some(&tx));
-                let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
-                return Err(err);
-            }
+            Err(err) => return Err(abort_activation(err, &mut tx)),
         };
     for w in apply_cfg_warnings {
         if !warnings.contains(&w) {
@@ -697,12 +731,7 @@ async fn run_upgrade_flow(
                 tx.step_history.push("db-checkpoint-captured".to_string());
             }
             Ok(None) => {}
-            Err(err) => {
-                let _ = rollback_swap_journal(paths, &journal_dir);
-                let _ = clear_transaction_artifacts(paths, Some(&tx));
-                let _ = remove_stored_release_dir(paths, &source_manifest.release_id);
-                return Err(err);
-            }
+            Err(err) => return Err(abort_activation(err, &mut tx)),
         }
     }
 
@@ -958,6 +987,15 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                         return Err(err);
                     }
                 };
+                if let Some(ref extras) = tx.target_extras {
+                    save_settings(
+                        &paths,
+                        &DeploymentSettings {
+                            format_version: super::models::SETTINGS_FORMAT_VERSION,
+                            extras: extras.clone(),
+                        },
+                    )?;
+                }
                 clear_transaction_artifacts(&paths, Some(&tx))?;
                 let _ = auto_prune_versions_keep_limit(
                     &paths,
@@ -968,28 +1006,40 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                 emit_resume_done(
                     ctx,
                     &tx,
-                    "continued-upgrade",
-                    diagnosis.drift.current_revision,
-                    Some(db_after),
-                    cfg_changed,
-                    cfg_bak,
-                    warnings,
+                    ResumeOutcome {
+                        outcome: "continued-upgrade",
+                        db_before: diagnosis.drift.current_revision,
+                        db_after: Some(db_after),
+                        config_changed: cfg_changed,
+                        config_backup_path: cfg_bak,
+                        warnings,
+                    },
                 );
                 return Ok(());
             }
-            // Safe default for interrupted activation: restore source via journal or `versions/` snapshot.
+            // Safe default for interrupted activation: confirm, then restore source via journal or snapshot.
+            ensure_confirmed(
+                ctx,
+                &format!(
+                    "Roll back interrupted upgrade activation (v{} -> v{}) and restore source release?",
+                    tx.source_version, tx.target_version
+                ),
+                false,
+            )?;
             restore_source_release_state(&paths, &tx, args.skip_env).await?;
             clear_transaction_artifacts(&paths, Some(&tx))?;
             let _ = remove_stored_release_dir(&paths, &tx.source_release_id);
             emit_resume_done(
                 ctx,
                 &tx,
-                "rolled-back-activation",
-                diagnosis.drift.current_revision.clone(),
-                diagnosis.drift.current_revision,
-                false,
-                None,
-                warnings,
+                ResumeOutcome {
+                    outcome: "rolled-back-activation",
+                    db_before: diagnosis.drift.current_revision.clone(),
+                    db_after: diagnosis.drift.current_revision,
+                    config_changed: false,
+                    config_backup_path: None,
+                    warnings,
+                },
             );
             Ok(())
         }
@@ -1023,18 +1073,29 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                 emit_resume_done(
                     ctx,
                     &tx,
-                    "rolled-back-to-source",
-                    diagnosis.drift.current_revision,
-                    Some(db_after),
-                    false,
-                    None,
-                    warnings,
+                    ResumeOutcome {
+                        outcome: "rolled-back-to-source",
+                        db_before: diagnosis.drift.current_revision,
+                        db_after: Some(db_after),
+                        config_changed: false,
+                        config_backup_path: None,
+                        warnings,
+                    },
                 );
                 return Ok(());
             }
 
             match &diagnosis.classification {
                 ResumeDbClassification::AtTarget => {
+                    if let Some(ref extras) = tx.target_extras {
+                        save_settings(
+                            &paths,
+                            &DeploymentSettings {
+                                format_version: super::models::SETTINGS_FORMAT_VERSION,
+                                extras: extras.clone(),
+                            },
+                        )?;
+                    }
                     clear_transaction_artifacts(&paths, Some(&tx))?;
                     let _ = auto_prune_versions_keep_limit(
                         &paths,
@@ -1045,12 +1106,14 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                     emit_resume_done(
                         ctx,
                         &tx,
-                        "finalized-already-migrated",
-                        tx.target_head.clone(),
-                        tx.target_head.clone(),
-                        false,
-                        None,
-                        warnings,
+                        ResumeOutcome {
+                            outcome: "finalized-already-migrated",
+                            db_before: tx.target_head.clone(),
+                            db_after: tx.target_head.clone(),
+                            config_changed: false,
+                            config_backup_path: None,
+                            warnings,
+                        },
                     );
                     Ok(())
                 }
@@ -1089,6 +1152,15 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                             return Err(err);
                         }
                     };
+                    if let Some(ref extras) = tx.target_extras {
+                        save_settings(
+                            &paths,
+                            &DeploymentSettings {
+                                format_version: super::models::SETTINGS_FORMAT_VERSION,
+                                extras: extras.clone(),
+                            },
+                        )?;
+                    }
                     clear_transaction_artifacts(&paths, Some(&tx))?;
                     let _ = auto_prune_versions_keep_limit(
                         &paths,
@@ -1099,12 +1171,14 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                     emit_resume_done(
                         ctx,
                         &tx,
-                        "resumed-database-upgrade",
-                        diagnosis.drift.current_revision,
-                        Some(db_after),
-                        false,
-                        None,
-                        warnings,
+                        ResumeOutcome {
+                            outcome: "resumed-database-upgrade",
+                            db_before: diagnosis.drift.current_revision,
+                            db_after: Some(db_after),
+                            config_changed: false,
+                            config_backup_path: None,
+                            warnings,
+                        },
                     );
                     Ok(())
                 }
@@ -1120,20 +1194,6 @@ pub async fn handle_resume(ctx: &AppContext, args: DeploymentResumeArgs) -> Resu
                     )))
                 }
             }
-        }
-        (TransactionOperation::Install, _) => {
-            clear_transaction_artifacts(&paths, Some(&tx))?;
-            emit_resume_done(
-                ctx,
-                &tx,
-                "cleared-install-marker",
-                diagnosis.drift.current_revision,
-                None,
-                false,
-                None,
-                warnings,
-            );
-            Ok(())
         }
     }
 }
@@ -1206,7 +1266,7 @@ async fn restore_source_release_state(
     }
 
     if !restored_via_journal {
-        let source = resolve_stored_release(paths, Some(&tx.source_release_id), None, None)?;
+        let source = resolve_stored_release(paths, &tx.source_release_id, None)?;
         let cur = paths
             .release_manifest_path
             .is_file()
@@ -1242,21 +1302,20 @@ async fn restore_source_release_state(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_resume_done(
-    ctx: &AppContext,
-    tx: &DeploymentTransaction,
-    outcome: &str,
+struct ResumeOutcome {
+    outcome: &'static str,
     db_before: Option<String>,
     db_after: Option<String>,
     config_changed: bool,
     config_backup_path: Option<String>,
     warnings: Vec<String>,
-) {
+}
+
+fn emit_resume_done(ctx: &AppContext, tx: &DeploymentTransaction, res: ResumeOutcome) {
     let report = DeploymentMutationReport {
         operation: "resume".to_string(),
         dry_run: false,
-        outcome: outcome.to_string(),
+        outcome: res.outcome.to_string(),
         source_release_id: Some(tx.source_release_id.clone()),
         source_version: Some(tx.source_version.clone()),
         target_release_id: Some(tx.target_release_id.clone()),
@@ -1265,14 +1324,14 @@ fn emit_resume_done(
         files_added: 0,
         files_updated: 0,
         files_removed: 0,
-        extras: Vec::new(),
-        config_changed,
-        config_backup_path,
-        db_revision_before: db_before,
-        db_revision_after: db_after,
+        extras: tx.target_extras.clone().unwrap_or_default(),
+        config_changed: res.config_changed,
+        config_backup_path: res.config_backup_path,
+        db_revision_before: res.db_before,
+        db_revision_after: res.db_after,
         backup_archive_path: None,
         backup_generated_key: None,
-        warnings,
+        warnings: res.warnings,
         next_steps: Vec::new(),
     };
     ctx.ui.render(&report);
@@ -1348,7 +1407,7 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
 
     let mut warnings = Vec::new();
     let _downloaded_holder;
-    let (pkg_path, csum_args, csum_source) = if args.from_github {
+    let (pkg_path, csum_args, csum_source, precomputed) = if args.from_github {
         let resolved = fetch_and_resolve_release(&args.online, args.require_github_digest).await?;
         warnings.extend(resolved.warnings.clone());
         _downloaded_holder = download_verified_github_release(resolved, ctx.ui.format()).await?;
@@ -1359,6 +1418,10 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
                 checksums: None,
             },
             Some(_downloaded_holder.checksum_source_label()),
+            Some((
+                _downloaded_holder.sha256.as_str(),
+                _downloaded_holder.size_bytes,
+            )),
         )
     } else {
         (
@@ -1366,6 +1429,7 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
                 CfmsError::InvalidArgument("Pass a local package path or `--from-github`".to_string())
             })?,
             args.checksum.clone(),
+            None,
             None,
         )
     };
@@ -1376,9 +1440,9 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
         csum_source.as_deref(),
         csum_args.checksums.as_deref(),
         None,
+        precomputed,
     )?;
 
-    fs::create_dir_all(&target_root)?;
     let paths = WorkspacePaths::for_target_project_root(&target_root, ctx.global.config.as_deref());
     let env_plan = plan_environment_options(
         &paths,
@@ -1438,6 +1502,9 @@ pub async fn handle_install(ctx: &AppContext, args: DeploymentInstallArgs) -> Re
         ),
         false,
     )?;
+
+    fs::create_dir_all(&target_root)?;
+    let paths = WorkspacePaths::for_target_project_root(&target_root, ctx.global.config.as_deref());
 
     for rel_posix in staged.manifest.manifest.files.keys() {
         let src_file = staged.extracted_dir.join(rel_posix);
@@ -1554,7 +1621,7 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
 
     let mut warnings = Vec::new();
     let _dl_guard;
-    let (pkg_path, csum_args, csum_source) = if args.from_github {
+    let (pkg_path, csum_args, csum_source, precomputed) = if args.from_github {
         let resolved = fetch_and_resolve_release(&args.online, args.require_github_digest).await?;
         warnings.extend(resolved.warnings.clone());
         _dl_guard = download_verified_github_release(resolved, ctx.ui.format()).await?;
@@ -1565,6 +1632,7 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
                 checksums: None,
             },
             Some(_dl_guard.checksum_source_label()),
+            Some((_dl_guard.sha256.as_str(), _dl_guard.size_bytes)),
         )
     } else {
         (
@@ -1572,6 +1640,7 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
                 CfmsError::InvalidArgument("Pass a reference package path or `--from-github`".to_string())
             })?,
             args.checksum.clone(),
+            None,
             None,
         )
     };
@@ -1582,6 +1651,7 @@ pub async fn handle_adopt(ctx: &AppContext, args: DeploymentAdoptArgs) -> Result
         csum_source.as_deref(),
         csum_args.checksums.as_deref(),
         None,
+        precomputed,
     )?;
 
     let mut mismatched = Vec::new();
@@ -2620,6 +2690,7 @@ client_id = "cfms-web"
             db_checkpoint_sha256: Some(ckpt_sha.clone()),
             last_error: Some("simulated migration failure".to_string()),
             observed_db_revision: Some("e952c02c1454".to_string()),
+            target_extras: None,
             step_history: vec!["files-swapped".to_string(), "db-migration-failed".to_string()],
         };
         save_transaction(&paths, &tx).unwrap();
@@ -2803,6 +2874,7 @@ client_id = "cfms-web"
             db_checkpoint_sha256: None,
             last_error: Some("simulated crash".to_string()),
             observed_db_revision: Some("d00000000000".to_string()),
+            target_extras: None,
             step_history: vec!["files-swapped".to_string()],
         };
         save_transaction(&paths, &tx).unwrap();
@@ -3064,6 +3136,7 @@ client_id = "cfms-web"
             db_checkpoint_sha256: None,
             last_error: Some("in-progress".to_string()),
             observed_db_revision: None,
+            target_extras: None,
             step_history: Vec::new(),
         };
         save_transaction(&paths, &active_tx).unwrap();
@@ -3407,7 +3480,7 @@ client_id = "cfms-web"
         v2_mb = serde_json::to_vec_pretty(&manifest).unwrap();
         write_release_zip(&v2_pkg, "cfms-0.15.0", &v2_files, &v2_mb);
 
-        let staged = stage_release_archive_with_source(&v2_pkg, None, None, None, None).unwrap();
+        let staged = stage_release_archive_with_source(&v2_pkg, None, None, None, None, None).unwrap();
         let pre = preflight_upgrade_database(&ctx, &paths, &staged.extracted_dir, false)
             .await
             .unwrap();
@@ -3432,22 +3505,24 @@ client_id = "cfms-web"
             pre.warnings
         );
 
-        let dry_report = run_upgrade_flow(
-            &ctx,
-            &paths,
-            "upgrade",
-            &v2_pkg,
-            &LocalChecksumArgs::default(),
-            None,
-            &DeploymentEnvArgs {
+        let dry_report = run_upgrade_flow(UpgradeRequest {
+            ctx: &ctx,
+            paths: &paths,
+            op_label: "upgrade",
+            package_path: &v2_pkg,
+            checksum: &LocalChecksumArgs::default(),
+            checksum_source_override: None,
+            precomputed_digest: None,
+            env_args: &DeploymentEnvArgs {
                 skip_env: true,
                 ..Default::default()
             },
-            &SafetyBackupArgs::default(),
-            false,
-            true,
-            Vec::new(),
-        )
+            backup_args: &SafetyBackupArgs::default(),
+            allow_destructive: false,
+            dry_run: true,
+            pre_lock: None,
+            warnings: Vec::new(),
+        })
         .await
         .unwrap();
         assert!(
@@ -3458,5 +3533,80 @@ client_id = "cfms-web"
             "dry-run report should preserve preflight advisory: {:?}",
             dry_report.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn install_dry_run_skips_creating_target_dir_and_clear_tx_removes_staging() {
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("fresh-dry-run-target");
+        let pkg = tmp.path().join("cfms-0.14.0.tar.gz");
+        let (files, mb) = build_release_bundle_map(
+            "0.14.0",
+            &[("e952c02c1454", None)],
+            &base_config_template(""),
+            &[],
+        );
+        write_release_targz(&pkg, "cfms-0.14.0", &files, &mb);
+
+        let ctx = test_ctx(&target_dir);
+        handle_install(
+            &ctx,
+            crate::cli::deployment::DeploymentInstallArgs {
+                target: Some(target_dir.clone()),
+                package: Some(pkg),
+                from_github: false,
+                online: OnlineReleaseArgs::default(),
+                require_github_digest: false,
+                checksum: LocalChecksumArgs::default(),
+                env: DeploymentEnvArgs {
+                    skip_env: true,
+                    ..Default::default()
+                },
+                skip_db_init: true,
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("dry-run install");
+
+        assert!(
+            !target_dir.exists(),
+            "dry-run install must not create target directory on disk"
+        );
+
+        // Verify clear_transaction_artifacts cleans up staging_dir as well as journal_dir.
+        let workspace = tmp.path().join("tx-cleanup");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/main.py"), "# cfms\n").unwrap();
+        let paths = WorkspacePaths::discover(Some(&workspace), None).unwrap();
+        let stage = staging_dir(&paths).join(".stage-tx-test-1");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("temp.bin"), b"payload").unwrap();
+
+        let tx = super::super::models::DeploymentTransaction {
+            format_version: 1,
+            transaction_id: "tx-test-1".to_string(),
+            operation: super::super::models::TransactionOperation::Upgrade,
+            phase: super::super::models::TransactionPhase::Activation,
+            started_at: Some("2026-01-01T00:00:00Z".to_string()),
+            source_release_id: "0.14.0-00000000".to_string(),
+            target_release_id: "0.15.0-aaaa1111".to_string(),
+            source_version: "0.14.0".to_string(),
+            target_version: "0.15.0".to_string(),
+            source_head: None,
+            target_head: None,
+            staging_dir: Some(stage.display().to_string()),
+            journal_dir: None,
+            db_checkpoint_path: None,
+            db_checkpoint_sha256: None,
+            last_error: None,
+            observed_db_revision: None,
+            target_extras: Some(Vec::new()),
+            step_history: Vec::new(),
+        };
+        super::super::repository::save_transaction(&paths, &tx).unwrap();
+        super::super::repository::clear_transaction_artifacts(&paths, Some(&tx)).unwrap();
+        assert!(!stage.exists(), "staging_dir must be removed on tx cleanup");
+        assert!(!paths.transaction_path().exists());
     }
 }

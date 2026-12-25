@@ -292,26 +292,27 @@ async fn check_storage_health(
     paths: &WorkspacePaths,
     doc: &ConfigDocument,
     summary: &ServerConfigSummary,
+    s3_cfg: Option<&crate::core::config::S3SectionConfig>,
     progress: &DelayedDoctorProgress,
 ) -> StorageHealthReport {
     let provider_kind = summary.storage_provider;
     if provider_kind == StorageProviderKind::S3 {
-        let s3_cfg = match doc.s3_config() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                return StorageHealthReport {
-                    provider: provider_kind.to_string(),
-                    target: "(unconfigured S3 bucket)".to_string(),
-                    resolved_region: None,
-                    force_path_style: None,
-                    healthy: false,
-                    error: Some(e.to_string()),
-                };
-            }
+        let Some(s3_cfg) = s3_cfg else {
+            return StorageHealthReport {
+                provider: provider_kind.to_string(),
+                target: "(unconfigured S3 bucket)".to_string(),
+                resolved_region: None,
+                force_path_style: None,
+                healthy: false,
+                error: Some(
+                    "Configuration is missing required [s3] table when provider.storage = 's3'"
+                        .to_string(),
+                ),
+            };
         };
 
         progress.set_stage("Resolving S3 client and probing bucket (HeadBucket)...");
-        match S3Storage::from_config(&s3_cfg).await {
+        match S3Storage::from_config(s3_cfg).await {
             Ok(s3) => {
                 let target = crate::storage::StorageBackend::target_description(&s3);
                 let resolved_region = Some(s3.region().to_string());
@@ -405,11 +406,13 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
     if config_exists {
         progress.set_stage("Parsing and validating config.toml...");
         match ConfigDocument::load(&paths.config_path) {
-            Ok(doc) => match doc.summary() {
-                Ok(summary) => {
+            Ok(doc) => match doc.summary_with_configs() {
+                Ok((summary, db_cfg, s3_cfg)) => {
                     if !args.skip_storage {
-                        storage_health =
-                            Some(check_storage_health(&paths, &doc, &summary, &progress).await);
+                        storage_health = Some(
+                            check_storage_health(&paths, &doc, &summary, s3_cfg.as_ref(), &progress)
+                                .await,
+                        );
                     }
                     if !args.skip_db {
                         progress.set_stage("Extracting target schema contract...");
@@ -433,19 +436,14 @@ pub async fn diagnose(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorRepor
                         };
 
                         progress.set_stage("Connecting to database and inspecting schema drift...");
-                        match doc.database_config() {
-                            Ok(db_cfg) => match DbPool::connect(&db_cfg, &paths).await {
-                                Ok(pool) => {
-                                    match SchemaInspector::inspect_against_ir(&pool, &target_ir)
-                                        .await
-                                    {
-                                        Ok(report) => database_schema = Some(report),
-                                        Err(e) => database_error = Some(e.to_string()),
-                                    }
-                                    pool.close().await;
+                        match DbPool::connect(&db_cfg, &paths).await {
+                            Ok(pool) => {
+                                match SchemaInspector::inspect_against_ir(&pool, &target_ir).await {
+                                    Ok(report) => database_schema = Some(report),
+                                    Err(e) => database_error = Some(e.to_string()),
                                 }
-                                Err(e) => database_error = Some(e.to_string()),
-                            },
+                                pool.close().await;
+                            }
                             Err(e) => database_error = Some(e.to_string()),
                         }
                     }

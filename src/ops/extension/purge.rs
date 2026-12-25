@@ -218,7 +218,7 @@ impl PurgeTx {
 
 /// Statically inspect `_extension.py` via `ruff_python_parser` to determine whether
 /// it defines a module-level function or class method named `ext_purge_data`.
-pub fn detect_ext_purge_data_hook(
+pub(crate) fn detect_ext_purge_data_hook(
     entrypoint: &Path,
     data_module: Option<&str>,
     warnings: &mut Vec<String>,
@@ -277,7 +277,7 @@ fn contains_ext_purge_data(stmts: &[Stmt]) -> bool {
 
 /// Verify that required purge tables (`options`, `system_states`, `audit_entries`) exist
 /// and return the live table inventory.
-pub async fn preflight_purge_schema(pool: &DbPool) -> Result<BTreeSet<String>> {
+pub(crate) async fn preflight_purge_schema(pool: &DbPool) -> Result<BTreeSet<String>> {
     let live_tables: BTreeSet<String> = pool.list_tables().await?.into_iter().collect();
     let missing: Vec<&str> = REQUIRED_PURGE_TABLES
         .iter()
@@ -549,7 +549,7 @@ async fn execute_rust_purge_tx(
     manifest_namespaces: &[String],
 ) -> Result<ExtensionPurgeSummary> {
     let audit_id = Uuid::new_v4().simple().to_string();
-    let logged_time = now_unix_seconds();
+    let logged_time = crate::core::time::now_unix_seconds();
 
     let mut tx = PurgeTx::begin(pool).await?;
     let db_namespaces = tx.fetch_owner_namespaces(identifier).await?;
@@ -656,7 +656,7 @@ fn discover_declared_data_tables(
 
     let mut scan_files: Vec<PathBuf> = Vec::new();
     if let Some(dir) = target.target_directory {
-        collect_py_files_shallow_recursive(dir, &mut scan_files);
+        collect_py_files_bounded(dir, 0, &mut scan_files);
     }
     if let Some(data_path) = resolve_dotted_python_module(&paths.server_root, data_mod)
         && !scan_files.contains(&data_path)
@@ -747,10 +747,6 @@ fn resolve_dotted_python_module(server_root: &Path, module_name: &str) -> Option
         return Some(init_file);
     }
     None
-}
-
-fn collect_py_files_shallow_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    collect_py_files_bounded(dir, 0, out);
 }
 
 fn collect_py_files_bounded(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -888,10 +884,6 @@ fn eval_literal_string(expr: &Expr) -> Option<String> {
         Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
         _ => None,
     }
-}
-
-fn now_unix_seconds() -> f64 {
-    crate::core::time::now_unix_seconds()
 }
 
 #[derive(Debug, Deserialize)]

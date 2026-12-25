@@ -196,30 +196,25 @@ impl DbPool {
 
     /// Query the current schema revision recorded in `alembic_version` (if present).
     pub async fn current_revision(&self) -> Result<Option<String>> {
-        let tables = self.list_tables().await?;
-        if !tables.iter().any(|t| t == "alembic_version") {
-            return Ok(None);
-        }
+        let query_res: std::result::Result<Vec<String>, sqlx::Error> = match self {
+            Self::Sqlite(pool) => sqlx::query("SELECT version_num FROM alembic_version")
+                .fetch_all(pool)
+                .await
+                .map(|rows| rows.into_iter().map(|r| r.get::<String, _>(0)).collect()),
+            Self::Mysql(pool) => sqlx::query("SELECT version_num FROM alembic_version")
+                .fetch_all(pool)
+                .await
+                .map(|rows| rows.into_iter().map(|r| r.get::<String, _>(0)).collect()),
+            Self::Postgres(pool) => sqlx::query("SELECT version_num FROM alembic_version")
+                .fetch_all(pool)
+                .await
+                .map(|rows| rows.into_iter().map(|r| r.get::<String, _>(0)).collect()),
+        };
 
-        let heads: Vec<String> = match self {
-            Self::Sqlite(pool) => {
-                let rows = sqlx::query("SELECT version_num FROM alembic_version")
-                    .fetch_all(pool)
-                    .await?;
-                rows.into_iter().map(|r| r.get::<String, _>(0)).collect()
-            }
-            Self::Mysql(pool) => {
-                let rows = sqlx::query("SELECT version_num FROM alembic_version")
-                    .fetch_all(pool)
-                    .await?;
-                rows.into_iter().map(|r| r.get::<String, _>(0)).collect()
-            }
-            Self::Postgres(pool) => {
-                let rows = sqlx::query("SELECT version_num FROM alembic_version")
-                    .fetch_all(pool)
-                    .await?;
-                rows.into_iter().map(|r| r.get::<String, _>(0)).collect()
-            }
+        let heads = match query_res {
+            Ok(heads) => heads,
+            Err(err) if is_missing_table_error(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
         };
 
         if heads.len() > 1 {
@@ -301,9 +296,26 @@ pub struct ServerCompatibility {
     pub warnings: Vec<String>,
 }
 
+/// Detect cross-dialect "relation/table does not exist" errors from `sqlx`.
+fn is_missing_table_error(err: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(db_err) = err else {
+        return false;
+    };
+    if let Some(code) = db_err.code() {
+        // PostgreSQL `42P01` (undefined_table), MySQL `1146` / SQLSTATE `42S02`
+        if matches!(code.as_ref(), "42P01" | "42S02" | "1146") {
+            return true;
+        }
+    }
+    let msg = db_err.message().to_ascii_lowercase();
+    msg.contains("no such table")
+        || msg.contains("doesn't exist")
+        || (msg.contains("relation") && msg.contains("does not exist"))
+}
+
 /// Parse a MySQL `SELECT VERSION()` string and enforce MySQL 8.0.13+ (non-MariaDB) compatibility,
 /// warning when running outside the CFMS-recommended `8.4.x` / `9.7.x` LTS series.
-pub fn check_mysql_version_string(raw: &str) -> Result<ServerCompatibility> {
+fn check_mysql_version_string(raw: &str) -> Result<ServerCompatibility> {
     let trimmed = raw.trim();
     if trimmed.to_ascii_lowercase().contains("mariadb") {
         return Err(CfmsError::Database(format!(

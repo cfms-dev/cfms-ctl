@@ -9,25 +9,24 @@ pub mod db;
 pub mod defaults;
 pub mod policy;
 
-use std::time::Duration;
-
 use console::style;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use serde::Serialize;
 
 use crate::cli::permission::{
     PermissionCommand, PermissionPurgeExpiredArgs, PermissionSyncDefaultsArgs,
 };
 use crate::core::error::{CfmsError, Result};
+use crate::core::time::format_unix_utc;
 use crate::db::backend::DbPool;
 use crate::ops::AppContext;
-use crate::ops::audit::filter::format_unix_utc;
 use crate::ops::permission::db::{
     GroupSyncStatus, inspect_default_groups, inspect_expired_permissions, preflight_purge_schema,
     preflight_sync_schema, purge_expired_permissions, sync_default_groups,
 };
 use crate::ops::permission::defaults::DefaultGroupPermissions;
 use crate::ops::permission::policy::{database_now, resolve_purge_config, validate_purge_args};
+use crate::ui::report::create_progress_bar;
 use crate::ui::{CommandReport, KeyValueTable, OutputFormat, UiConsole, confirm_or_abort, styled_table};
 
 /// Report for `cfms-ctl permission purge-expired`.
@@ -300,33 +299,36 @@ pub async fn purge_expired(
     ctx: &AppContext,
     args: &PermissionPurgeExpiredArgs,
 ) -> Result<PermissionPurgeReport> {
-    let _ = validate_purge_args(args)?;
-    ensure_json_confirmed(
-        &ctx.ui,
-        !args.dry_run,
-        ctx.global.yes,
-        "Refusing interactive confirmation in JSON output mode; pass --yes to purge or --dry-run to preview",
-    )?;
+    validate_purge_request(args, &ctx.ui, ctx.global.yes)?;
 
     let paths = ctx.resolve_paths()?;
     let pool = ctx.connect_db(&paths).await?;
-    purge_expired_with_context(&pool, args, &ctx.ui, ctx.global.yes).await
+    let res = purge_expired_inner(&pool, args, &ctx.ui, ctx.global.yes).await;
+    pool.close().await;
+    res
 }
 
-/// Core testable implementation of `purge-expired` with an injected pool.
-async fn purge_expired_with_context(
-    pool: &DbPool,
+fn validate_purge_request(
     args: &PermissionPurgeExpiredArgs,
     ui: &UiConsole,
     yes: bool,
-) -> Result<PermissionPurgeReport> {
+) -> Result<()> {
     let _ = validate_purge_args(args)?;
     ensure_json_confirmed(
         ui,
         !args.dry_run,
         yes,
         "Refusing interactive confirmation in JSON output mode; pass --yes to purge or --dry-run to preview",
-    )?;
+    )
+}
+
+/// Core testable implementation of `purge-expired` with an injected pool.
+async fn purge_expired_inner(
+    pool: &DbPool,
+    args: &PermissionPurgeExpiredArgs,
+    ui: &UiConsole,
+    yes: bool,
+) -> Result<PermissionPurgeReport> {
 
     let warnings = preflight_purge_schema(pool, args.scope).await?;
     let cfg = resolve_purge_config(pool, args).await?;
@@ -435,36 +437,24 @@ pub async fn sync_defaults(
     ctx: &AppContext,
     args: &PermissionSyncDefaultsArgs,
 ) -> Result<PermissionSyncReport> {
-    if args.check && ctx.global.yes {
-        return Err(CfmsError::InvalidArgument(
-            "--check cannot be combined with --yes".to_string(),
-        ));
-    }
-    ensure_json_confirmed(
-        &ctx.ui,
-        !args.dry_run && !args.check,
-        ctx.global.yes,
-        "Refusing interactive confirmation in JSON output mode; pass --yes to apply or --dry-run to preview",
-    )?;
+    validate_sync_request(args, &ctx.ui, ctx.global.yes)?;
 
     let paths = ctx.resolve_paths()?;
     let defaults = DefaultGroupPermissions::resolve(&paths, args.defaults_file.as_deref())?;
     let target_groups = defaults.select_target_groups(&args.groups)?;
     let pool = ctx.connect_db(&paths).await?;
 
-    sync_defaults_with_context(&pool, &defaults, &target_groups, args, &ctx.ui, ctx.global.yes)
-        .await
+    let res = sync_defaults_inner(&pool, &defaults, &target_groups, args, &ctx.ui, ctx.global.yes)
+        .await;
+    pool.close().await;
+    res
 }
 
-/// Core testable implementation of `sync-defaults` with injected pool and resolved defaults.
-async fn sync_defaults_with_context(
-    pool: &DbPool,
-    defaults: &DefaultGroupPermissions,
-    target_groups: &[String],
+fn validate_sync_request(
     args: &PermissionSyncDefaultsArgs,
     ui: &UiConsole,
     yes: bool,
-) -> Result<PermissionSyncReport> {
+) -> Result<()> {
     if args.check && yes {
         return Err(CfmsError::InvalidArgument(
             "--check cannot be combined with --yes".to_string(),
@@ -480,7 +470,18 @@ async fn sync_defaults_with_context(
         !args.dry_run && !args.check,
         yes,
         "Refusing interactive confirmation in JSON output mode; pass --yes to apply or --dry-run to preview",
-    )?;
+    )
+}
+
+/// Core testable implementation of `sync-defaults` with injected pool and resolved defaults.
+async fn sync_defaults_inner(
+    pool: &DbPool,
+    defaults: &DefaultGroupPermissions,
+    target_groups: &[String],
+    args: &PermissionSyncDefaultsArgs,
+    ui: &UiConsole,
+    yes: bool,
+) -> Result<PermissionSyncReport> {
 
     preflight_sync_schema(pool).await?;
     let db_now = database_now(pool).await?;
@@ -589,20 +590,12 @@ fn ensure_json_confirmed(
 }
 
 fn make_progress_bar(ui: &UiConsole, total: u64, msg: &str) -> ProgressBar {
-    match ui.format() {
-        OutputFormat::Human => {
-            let pb = ProgressBar::new(total);
-            if let Ok(style) = ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
-            ) {
-                pb.set_style(style.progress_chars("=>-"));
-            }
-            pb.set_message(msg.to_string());
-            pb.enable_steady_tick(Duration::from_millis(120));
-            pb
-        }
-        OutputFormat::Json => ProgressBar::hidden(),
-    }
+    create_progress_bar(
+        ui.format(),
+        Some(total),
+        "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+        msg,
+    )
 }
 
 #[cfg(test)]
@@ -619,6 +612,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::str::FromStr;
+    use std::time::Duration;
     use tempfile::TempDir;
     use uuid::Uuid;
 

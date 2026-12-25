@@ -8,12 +8,12 @@ pub const ROOT_SCHEMA_REVISION: &str = "e952c02c1454";
 
 /// Metadata describing a single revision in the CFMS linear Alembic schema chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SchemaRevisionInfo {
+pub(crate) struct SchemaRevisionInfo {
     pub id: &'static str,
 }
 
 /// Ordered linear chain of supported CFMS Alembic revisions from `e952c02c1454` (0.14.0) to `a66108639ed7`.
-pub const SCHEMA_REVISIONS: &[SchemaRevisionInfo] = &[
+const SCHEMA_REVISIONS: &[SchemaRevisionInfo] = &[
     SchemaRevisionInfo { id: "e952c02c1454" },
     SchemaRevisionInfo { id: "a66108639ed7" },
 ];
@@ -27,7 +27,7 @@ pub fn is_known_revision(revision: &str) -> bool {
 /// Return the ordered slice of revisions to execute after `current_revision` to reach HEAD,
 /// or `None` if `current_revision` is unknown.
 #[must_use]
-pub fn revisions_after(current_revision: &str) -> Option<&'static [SchemaRevisionInfo]> {
+pub(crate) fn revisions_after(current_revision: &str) -> Option<&'static [SchemaRevisionInfo]> {
     let idx = SCHEMA_REVISIONS
         .iter()
         .position(|rev| rev.id == current_revision)?;

@@ -15,7 +15,7 @@ use crate::cli::user::{
 };
 use crate::core::config::ConfigDocument;
 use crate::core::error::{CfmsError, Result};
-use crate::core::paths::WorkspacePaths;
+use crate::core::time::now_unix_seconds;
 use crate::db::DbPool;
 use crate::ops::AppContext;
 use crate::ops::user::auth_policy::{
@@ -26,10 +26,9 @@ use crate::ops::user::db::{
     DbExec, DbTx, OidcRow, PasswordRow, PublicKeyRow, SchemaPreflight, TotpRow, UserRow,
     apply_policy_mutations, count_all_users, delete_totp_credentials_by_users,
     fetch_all_user_ids, fetch_oidc_by_users, fetch_passwords_by_users, fetch_policies_by_users,
-    fetch_public_keys_by_users, fetch_totp_candidate_user_ids, fetch_totps_by_users,
+    fetch_public_keys_by_users, fetch_totp_candidates, fetch_totps_by_users,
     fetch_user_by_username, fetch_users_by_ids, group_policies_by_user, insert_audit_entry,
-    now_unix_seconds, preflight_user_schema, update_user_secrets_chunked,
-    upsert_user_password,
+    preflight_user_schema, update_user_secrets_chunked, upsert_user_password,
 };
 use crate::ops::user::password::{
     PasswordPolicyConfig, generate_random_hex, hash_password_argon2id,
@@ -196,30 +195,34 @@ async fn reset_password(ctx: &AppContext, args: UserResetPasswordArgs) -> Result
     let db_cfg = config.database_config()?;
     let pool = DbPool::connect(&db_cfg, &paths).await?;
 
-    let preflight = preflight_user_schema(&pool).await?;
-    let policy_cfg = PasswordPolicyConfig::load(&pool).await?;
-    let explicit_password = read_explicit_password_input(&args, &ctx.ui).await?;
-    if let Some(pw) = &explicit_password {
-        policy_cfg.validate(pw)?;
+    let result = async {
+        let preflight = preflight_user_schema(&pool).await?;
+        let policy_cfg = PasswordPolicyConfig::load(&pool).await?;
+        let explicit_password = read_explicit_password_input(&args, &ctx.ui).await?;
+        if let Some(pw) = &explicit_password {
+            policy_cfg.validate(pw)?;
+        }
+
+        let _lock = if args.dry_run {
+            None
+        } else {
+            Some(ctx.acquire_server_lock(&paths, false)?)
+        };
+
+        reset_password_inner(
+            &config,
+            &pool,
+            &preflight,
+            &policy_cfg,
+            explicit_password,
+            args,
+            &ctx.ui,
+        )
+        .await
     }
-
-    let _lock = if args.dry_run {
-        None
-    } else {
-        Some(ctx.acquire_server_lock(&paths, false)?)
-    };
-
-    let report = reset_password_inner(
-        &config,
-        &pool,
-        &preflight,
-        &policy_cfg,
-        explicit_password,
-        args,
-        &ctx.ui,
-    )
-    .await?;
+    .await;
     pool.close().await;
+    let report = result?;
     ctx.ui.render(&report);
     Ok(())
 }
@@ -232,22 +235,26 @@ async fn rotate_secrets(ctx: &AppContext, args: UserRotateSecretsArgs) -> Result
     let paths = ctx.resolve_paths()?;
     let pool = ctx.connect_db(&paths).await?;
 
-    if !args.dry_run && args.username.is_none() {
-        confirm_destructive(
-            &ctx.ui,
-            "Rotate secret keys for ALL users? This will invalidate every active session.",
-            ctx.global.yes,
-        )?;
+    let result = async {
+        if !args.dry_run && args.username.is_none() {
+            confirm_destructive(
+                &ctx.ui,
+                "Rotate secret keys for ALL users? This will invalidate every active session.",
+                ctx.global.yes,
+            )?;
+        }
+
+        let _lock = if args.dry_run {
+            None
+        } else {
+            Some(ctx.acquire_server_lock(&paths, false)?)
+        };
+
+        rotate_secrets_with_context(&pool, args).await
     }
-
-    let _lock = if args.dry_run {
-        None
-    } else {
-        Some(ctx.acquire_server_lock(&paths, false)?)
-    };
-
-    let report = rotate_secrets_with_context(&pool, args).await?;
+    .await;
     pool.close().await;
+    let report = result?;
     ctx.ui.render(&report);
     Ok(())
 }
@@ -260,23 +267,27 @@ async fn clear_totp(ctx: &AppContext, args: UserClearTotpArgs) -> Result<()> {
     let db_cfg = config.database_config()?;
     let pool = DbPool::connect(&db_cfg, &paths).await?;
 
-    if !args.dry_run && args.all_users {
-        let prompt = if args.revoke_sessions {
-            "Clear TOTP credentials and policies for ALL affected users, and revoke their sessions?"
+    let result = async {
+        if !args.dry_run && args.all_users {
+            let prompt = if args.revoke_sessions {
+                "Clear TOTP credentials and policies for ALL affected users, and revoke their sessions?"
+            } else {
+                "Clear TOTP credentials and policies for ALL affected users (active sessions preserved)?"
+            };
+            confirm_destructive(&ctx.ui, prompt, ctx.global.yes)?;
+        }
+
+        let _lock = if args.dry_run {
+            None
         } else {
-            "Clear TOTP credentials and policies for ALL affected users (active sessions preserved)?"
+            Some(ctx.acquire_server_lock(&paths, false)?)
         };
-        confirm_destructive(&ctx.ui, prompt, ctx.global.yes)?;
+
+        clear_totp_with_context(&config, &pool, args).await
     }
-
-    let _lock = if args.dry_run {
-        None
-    } else {
-        Some(ctx.acquire_server_lock(&paths, false)?)
-    };
-
-    let report = clear_totp_with_context(&config, &pool, args).await?;
+    .await;
     pool.close().await;
+    let report = result?;
     ctx.ui.render(&report);
     Ok(())
 }
@@ -285,8 +296,8 @@ fn confirm_destructive(ui: &UiConsole, prompt: &str, yes: bool) -> Result<()> {
     confirm_or_abort(prompt, yes, ui.format())
 }
 
-pub async fn reset_password_with_context(
-    _paths: &WorkspacePaths,
+#[cfg(test)]
+async fn reset_password_with_context(
     config: &ConfigDocument,
     pool: &DbPool,
     args: UserResetPasswordArgs,
@@ -494,13 +505,10 @@ async fn reset_password_inner(
     })
 }
 
-pub async fn rotate_secrets_with_context(
+async fn rotate_secrets_with_context(
     pool: &DbPool,
     args: UserRotateSecretsArgs,
 ) -> Result<RotateSecretsReport> {
-    if let Some(u) = &args.username {
-        validate_username(u)?;
-    }
     let _preflight = preflight_user_schema(pool).await?;
 
     let scope = match &args.username {
@@ -529,14 +537,14 @@ pub async fn rotate_secrets_with_context(
     }
 
     let mut tx = DbTx::begin(pool).await?;
-    let targets: Vec<(Uuid, String)> = match &args.username {
+    let targets: Vec<Uuid> = match &args.username {
         Some(u) => {
             let user = fetch_user_by_username(&mut DbExec::Tx(&mut tx), u)
                 .await?
                 .ok_or_else(|| {
                     CfmsError::InvalidArgument(format!("User '{u}' does not exist"))
                 })?;
-            vec![(user.id, user.username)]
+            vec![user.id]
         }
         None => fetch_all_user_ids(&mut DbExec::Tx(&mut tx)).await?,
     };
@@ -552,10 +560,10 @@ pub async fn rotate_secrets_with_context(
     }
 
     let updates: Vec<(Uuid, String)> = targets
-        .iter()
-        .map(|(id, _)| {
+        .into_iter()
+        .map(|id| {
             let secret = generate_random_hex(32);
-            (*id, secret.as_str().to_string())
+            (id, secret.as_str().to_string())
         })
         .collect();
 
@@ -577,12 +585,11 @@ pub async fn rotate_secrets_with_context(
     })
 }
 
-pub async fn clear_totp_with_context(
+async fn clear_totp_with_context(
     config: &ConfigDocument,
     pool: &DbPool,
     args: UserClearTotpArgs,
 ) -> Result<ClearTotpReport> {
-    validate_clear_totp_args(&args)?;
     let preflight = preflight_user_schema(pool).await?;
     let active_oidc_issuer = config.oidc_sso_issuer();
 
@@ -752,15 +759,15 @@ async fn plan_clear_totp(
     target_username: Option<&str>,
     active_oidc_issuer: Option<&str>,
 ) -> Result<ClearTotpPlan> {
-    let users: Vec<UserRow> = match target_username {
+    let (users, preloaded_policies) = match target_username {
         Some(u) => {
             let row = fetch_user_by_username(exec, u).await?.ok_or_else(|| {
                 CfmsError::InvalidArgument(format!("User '{u}' does not exist"))
             })?;
-            vec![row]
+            (vec![row], None)
         }
         None => {
-            let candidate_ids = fetch_totp_candidate_user_ids(exec).await?;
+            let (candidate_ids, preloaded) = fetch_totp_candidates(exec).await?;
             if candidate_ids.is_empty() {
                 return Ok(ClearTotpPlan {
                     affected: Vec::new(),
@@ -769,7 +776,7 @@ async fn plan_clear_totp(
                     updated_policies: 0,
                 });
             }
-            fetch_users_by_ids(exec, &candidate_ids).await?
+            (fetch_users_by_ids(exec, &candidate_ids).await?, preloaded)
         }
     };
 
@@ -778,7 +785,10 @@ async fn plan_clear_totp(
     let totps = fetch_totps_by_users(exec, &user_ids).await?;
     let public_keys = fetch_public_keys_by_users(exec, &user_ids).await?;
     let oidcs = load_oidc_by_users_if_present(exec, preflight, &user_ids).await?;
-    let mut policies_map = group_policies_by_user(fetch_policies_by_users(exec, &user_ids).await?);
+    let mut policies_map = match preloaded_policies {
+        Some(map) => map,
+        None => group_policies_by_user(fetch_policies_by_users(exec, &user_ids).await?),
+    };
 
     let pw_by_user: HashMap<Uuid, PasswordRow> =
         passwords.into_iter().map(|p| (p.user_id, p)).collect();
@@ -1008,6 +1018,7 @@ mod tests {
     use super::*;
     use crate::cli::GlobalOpts;
     use crate::core::RuntimeLock;
+    use crate::core::paths::WorkspacePaths;
     use crate::db::backend::DatabaseKind;
     use crate::db::schema::LATEST_SCHEMA_REVISION;
     use crate::ui::OutputFormat;
@@ -1189,7 +1200,6 @@ mod tests {
 
         let ui = UiConsole::new(OutputFormat::Json);
         let report = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1271,7 +1281,6 @@ mod tests {
 
         let ui = UiConsole::new(OutputFormat::Json);
         let bob_report = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1325,7 +1334,6 @@ mod tests {
         // --no-ensure-login-policy skips policy creation, and --dry-run touches nothing
         let carol = insert_user(&env.pool, "carol", 0, &"c".repeat(64)).await;
         let carol_report = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1353,7 +1361,6 @@ mod tests {
         assert_eq!(carol_pol_count, 0);
 
         let dry = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1389,7 +1396,6 @@ mod tests {
         let ui = UiConsole::new(OutputFormat::Json);
 
         let empty_err = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1408,7 +1414,6 @@ mod tests {
         assert!(matches!(empty_err, CfmsError::InvalidArgument(_)));
 
         let weak_err = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1427,7 +1432,6 @@ mod tests {
         assert!(matches!(weak_err, CfmsError::InvalidArgument(_)));
 
         let missing_err = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {
@@ -1446,7 +1450,6 @@ mod tests {
         assert!(matches!(missing_err, CfmsError::InvalidArgument(_)));
 
         let ok = reset_password_with_context(
-            &env.paths,
             &env.config,
             &env.pool,
             UserResetPasswordArgs {

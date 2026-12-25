@@ -72,7 +72,7 @@ pub struct PolicyMutation {
 
 /// Built-in provider metadata matching `auth_registry` + `oidc_sso`.
 #[must_use]
-pub fn method_supports_purpose(method: &str, purpose: AuthPurpose) -> bool {
+fn method_supports_purpose(method: &str, purpose: AuthPurpose) -> bool {
     match method {
         "password" | "publickey" => true,
         "totp" => matches!(purpose, AuthPurpose::Mfa | AuthPurpose::Escalation),

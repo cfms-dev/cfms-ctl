@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use crate::core::time::parse_rfc3339;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use crate::core::error::{CfmsError, Result};
 use crate::db::schema::ddl::ColumnType;
 use crate::db::schema::ir::{SCHEMA_IR_VERSION, SchemaIr};
@@ -296,7 +296,7 @@ pub struct ExtensionTableBackupSpec {
     pub backup_component: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct ConfigurationPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pepper: Option<String>,
@@ -305,8 +305,7 @@ pub struct ConfigurationPayload {
 }
 
 /// Lossless representation of unknown non-critical MessagePack metadata inside [`ManifestHeader`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MsgPackMetaValue {
     Null,
     Bool(bool),
@@ -314,9 +313,25 @@ pub enum MsgPackMetaValue {
     U64(u64),
     F64Bits(u64),
     Str(String),
-    Bytes(#[serde(with = "msgpack_bytes")] Vec<u8>),
+    Bytes(Vec<u8>),
     Array(Vec<Self>),
     Map(BTreeMap<String, Self>),
+}
+
+impl Serialize for MsgPackMetaValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(v) => serializer.serialize_bool(*v),
+            Self::I64(v) => serializer.serialize_i64(*v),
+            Self::U64(v) => serializer.serialize_u64(*v),
+            Self::F64Bits(bits) => serializer.serialize_f64(f64::from_bits(*bits)),
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Bytes(b) => serializer.serialize_bytes(b),
+            Self::Array(arr) => arr.serialize(serializer),
+            Self::Map(map) => map.serialize(serializer),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MsgPackMetaValue {
@@ -435,22 +450,24 @@ pub struct ManifestHeader {
     pub non_critical_fields: BTreeMap<String, MsgPackMetaValue>,
 }
 
+/// Inputs required to construct a canonical [`ManifestHeader`].
+pub(crate) struct ManifestHeaderSpec {
+    pub created_at: String,
+    pub server_version: String,
+    pub schema_revision: String,
+    pub components: Vec<String>,
+    pub storage_provider: String,
+    pub extension_tables: Vec<ExtensionTableBackupSpec>,
+    pub table_order: Vec<String>,
+    pub tables: BTreeMap<String, TableSchemaSpec>,
+    pub schema_ir: SchemaIr,
+    pub configuration: ConfigurationPayload,
+}
+
 impl ManifestHeader {
     /// Construct a new [`ManifestHeader`] populated with the canonical `content_type`,
     /// `version`, and `critical` declarations.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        created_at: String,
-        server_version: String,
-        schema_revision: String,
-        components: Vec<String>,
-        storage_provider: String,
-        extension_tables: Vec<ExtensionTableBackupSpec>,
-        table_order: Vec<String>,
-        tables: BTreeMap<String, TableSchemaSpec>,
-        schema_ir: SchemaIr,
-        configuration: ConfigurationPayload,
-    ) -> Self {
+    pub(crate) fn from_spec(spec: ManifestHeaderSpec) -> Self {
         Self {
             content_type: MANIFEST_CONTENT_TYPE.to_string(),
             version: BACKUP_FORMAT_VERSION,
@@ -458,16 +475,16 @@ impl ManifestHeader {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            created_at,
-            server_version,
-            schema_revision,
-            components,
-            storage_provider,
-            extension_tables,
-            table_order,
-            tables,
-            schema_ir,
-            configuration,
+            created_at: spec.created_at,
+            server_version: spec.server_version,
+            schema_revision: spec.schema_revision,
+            components: spec.components,
+            storage_provider: spec.storage_provider,
+            extension_tables: spec.extension_tables,
+            table_order: spec.table_order,
+            tables: spec.tables,
+            schema_ir: spec.schema_ir,
+            configuration: spec.configuration,
             non_critical_fields: BTreeMap::new(),
         }
     }
@@ -742,6 +759,25 @@ impl Write for CountingWriter {
     }
 }
 
+/// Fast conservative upper bound on `rmp_serde::encode::write_named` byte length for a row.
+/// Guaranteed `>=` the actual encoded byte length so rows approaching `MAX_ROW_BYTES` always
+/// fall back to exact counting while ordinary rows skip double serialization.
+fn estimate_row_encoded_upper_bound(row: &[BackupValue]) -> usize {
+    row.iter().fold(8usize, |acc, val| {
+        let cell_bound = match val {
+            BackupValue::Null => 8,
+            BackupValue::Bool(_) => 12,
+            BackupValue::I64(_) => 20,
+            BackupValue::F64Bits(_) => 24,
+            BackupValue::Uuid(_) => 48,
+            BackupValue::Str(s) => 16usize.saturating_add(s.len()),
+            BackupValue::Bytes(b) => 16usize.saturating_add(b.len()),
+            BackupValue::JsonText(s) => 20usize.saturating_add(s.len()),
+        };
+        acc.saturating_add(cell_bound)
+    })
+}
+
 /// Whether `nodes`, `folders`, and `documents` stream interleaved as one depth-ordered hierarchy group.
 #[must_use]
 pub fn is_coupled_node_group(manifest: &ManifestHeader) -> bool {
@@ -823,16 +859,19 @@ impl<W: Write> StreamRecordWriter<W> {
         if rows.is_empty() {
             return Ok(());
         }
-        // Validate per-row limit without allocating per-row buffers
+        // Fast upper-bound check skips redundant MessagePack pre-encoding for ordinary rows;
+        // only rows approaching MAX_ROW_BYTES run the exact CountingWriter check.
         for row in &rows {
-            let mut counter = CountingWriter(0);
-            rmp_serde::encode::write_named(&mut counter, row)
-                .map_err(|e| CfmsError::Backup(format!("Row MessagePack encode failed: {e}")))?;
-            if counter.0 > MAX_ROW_BYTES {
-                return Err(CfmsError::ArchiveIntegrity(format!(
-                    "Serialized row in table '{table_name}' ({} bytes) exceeds backup row limit ({MAX_ROW_BYTES} bytes)",
-                    counter.0
-                )));
+            if estimate_row_encoded_upper_bound(row) > MAX_ROW_BYTES {
+                let mut counter = CountingWriter(0);
+                rmp_serde::encode::write_named(&mut counter, row)
+                    .map_err(|e| CfmsError::Backup(format!("Row MessagePack encode failed: {e}")))?;
+                if counter.0 > MAX_ROW_BYTES {
+                    return Err(CfmsError::ArchiveIntegrity(format!(
+                        "Serialized row in table '{table_name}' ({} bytes) exceeds backup row limit ({MAX_ROW_BYTES} bytes)",
+                        counter.0
+                    )));
+                }
             }
         }
         self.write_msgpack_frame(
@@ -1257,9 +1296,9 @@ impl<R: Read> StreamRecordReader<R> {
         }
 
         if tag == TAG_BLOB_CHUNK {
-            if len < 8 {
+            if len <= 8 {
                 return Err(CfmsError::ArchiveIntegrity(
-                    "BlobChunk payload shorter than 8-byte blob_id header".to_string(),
+                    "BlobChunk payload must contain an 8-byte blob_id header and at least 1 byte of data".to_string(),
                 ));
             }
             let mut id_buf = [0u8; 8];
@@ -1289,16 +1328,20 @@ impl<R: Read> StreamRecordReader<R> {
             TAG_TABLE_START => StreamRecord::TableStart(decode_msgpack(&payload, "TableStart")?),
             TAG_TABLE_ROW_BATCH => {
                 let batch: TableRowBatchPayload = decode_msgpack(&payload, "TableRowBatch")?;
+                // Only run exact MessagePack byte counting for rows whose fast upper bound
+                // approaches MAX_ROW_BYTES, avoiding per-row re-serialization on every verify/import.
                 for row in &batch.rows {
-                    let mut counter = CountingWriter(0);
-                    rmp_serde::encode::write(&mut counter, row).map_err(|e| {
-                        CfmsError::ArchiveIntegrity(format!("Invalid row batch item: {e}"))
-                    })?;
-                    if counter.0 > MAX_ROW_BYTES {
-                        return Err(CfmsError::ArchiveIntegrity(format!(
-                            "Row in table '{}' exceeds limit ({MAX_ROW_BYTES} bytes)",
-                            batch.table_name
-                        )));
+                    if estimate_row_encoded_upper_bound(row) > MAX_ROW_BYTES {
+                        let mut counter = CountingWriter(0);
+                        rmp_serde::encode::write_named(&mut counter, row).map_err(|e| {
+                            CfmsError::ArchiveIntegrity(format!("Invalid row batch item: {e}"))
+                        })?;
+                        if counter.0 > MAX_ROW_BYTES {
+                            return Err(CfmsError::ArchiveIntegrity(format!(
+                                "Row in table '{}' exceeds limit ({MAX_ROW_BYTES} bytes)",
+                                batch.table_name
+                            )));
+                        }
                     }
                 }
                 StreamRecord::TableRowBatch(batch)
@@ -1378,21 +1421,21 @@ mod tests {
 
     fn test_manifest_header() -> ManifestHeader {
         let ir = builtin_schema_ir(false);
-        ManifestHeader::new(
-            "2026-11-14T00:00:00Z".to_string(),
-            "0.14.0".to_string(),
-            "e952c02c1454".to_string(),
-            vec!["accounts".to_string(), "audit".to_string()],
-            "local".to_string(),
-            vec![],
-            vec![
+        ManifestHeader::from_spec(ManifestHeaderSpec {
+            created_at: "2026-11-14T00:00:00Z".to_string(),
+            server_version: "0.14.0".to_string(),
+            schema_revision: "e952c02c1454".to_string(),
+            components: vec!["accounts".to_string(), "audit".to_string()],
+            storage_provider: "local".to_string(),
+            extension_tables: vec![],
+            table_order: vec![
                 "accounts".to_string(),
                 "audit_entries".to_string(),
             ],
-            BTreeMap::new(),
-            ir,
-            ConfigurationPayload::default(),
-        )
+            tables: BTreeMap::new(),
+            schema_ir: ir,
+            configuration: ConfigurationPayload::default(),
+        })
     }
 
     fn encode_msgpack_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -1629,5 +1672,30 @@ mod tests {
         let err =
             validate_manifest_header(&bad_created, &env_bad_created, &expected_tables).unwrap_err();
         assert!(err.to_string().contains("RFC 3339"));
+    }
+
+    #[test]
+    fn msgpack_meta_f64_serializes_as_float_and_empty_blob_chunk_is_rejected() {
+        let val = MsgPackMetaValue::F64Bits(3.5_f64.to_bits());
+        let encoded = rmp_serde::to_vec(&val).expect("encode f64 meta");
+        let decoded_f64: f64 = rmp_serde::from_slice(&encoded).expect("decode as f64");
+        assert!((decoded_f64 - 3.5).abs() < f64::EPSILON);
+        let decoded_meta: MsgPackMetaValue = rmp_serde::from_slice(&encoded).expect("decode meta");
+        assert_eq!(decoded_meta, val);
+
+        // A BlobChunk frame whose payload length is exactly 8 (only blob_id, 0 data bytes) must fail.
+        let mut bytes = Vec::new();
+        {
+            let mut w = StreamRecordWriter::new(&mut bytes);
+            w.write_manifest_header(&test_manifest_header()).unwrap();
+        }
+        bytes.push(TAG_BLOB_CHUNK);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+
+        let (_manifest, mut reader) = StreamRecordReader::open(Cursor::new(bytes)).unwrap();
+        let err = reader.next_record().unwrap_err();
+        assert!(matches!(err, CfmsError::ArchiveIntegrity(_)));
+        assert!(err.to_string().contains("BlobChunk payload"));
     }
 }

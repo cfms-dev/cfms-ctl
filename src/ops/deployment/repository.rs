@@ -68,7 +68,7 @@ pub fn tx_root_dir(paths: &WorkspacePaths) -> PathBuf {
 }
 
 #[must_use]
-pub fn settings_path(paths: &WorkspacePaths) -> PathBuf {
+pub(crate) fn settings_path(paths: &WorkspacePaths) -> PathBuf {
     paths.maintenance_root.join(SETTINGS_FILENAME)
 }
 
@@ -151,6 +151,13 @@ pub fn load_transaction(paths: &WorkspacePaths) -> Result<Option<DeploymentTrans
             path.display()
         ))
     })?;
+    if tx.format_version != super::models::TRANSACTION_FORMAT_VERSION {
+        return Err(CfmsError::Deployment(format!(
+            "Unsupported transaction format_version {} in '{}'",
+            tx.format_version,
+            path.display()
+        )));
+    }
     Ok(Some(tx))
 }
 
@@ -162,12 +169,30 @@ pub fn save_transaction(paths: &WorkspacePaths, tx: &DeploymentTransaction) -> R
 }
 
 pub fn clear_transaction_artifacts(paths: &WorkspacePaths, tx: Option<&DeploymentTransaction>) -> Result<()> {
-    if let Some(record) = tx
-        && let Some(ref j_dir) = record.journal_dir
-    {
-        let p = PathBuf::from(j_dir);
-        if p.exists() {
-            let _ = retry_fs_op(|| fs::remove_dir_all(&p));
+    if let Some(record) = tx {
+        if let Some(ref j_dir) = record.journal_dir {
+            let p = PathBuf::from(j_dir);
+            if p.exists() {
+                let _ = retry_fs_op(|| fs::remove_dir_all(&p));
+            }
+        }
+        if let Some(ref s_dir) = record.staging_dir {
+            let st_path = PathBuf::from(s_dir);
+            let root_staging = staging_dir(paths);
+            // Staging extracts into `<staging_dir>/.stage-XXXX/release`; remove the `.stage-*` dir when inside staging_dir.
+            let target_cleanup = st_path
+                .parent()
+                .filter(|parent| {
+                    parent.parent() == Some(root_staging.as_path())
+                        && parent
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(".stage-"))
+                })
+                .map_or_else(|| st_path.clone(), Path::to_path_buf);
+            if target_cleanup.exists() {
+                let _ = retry_fs_op(|| fs::remove_dir_all(&target_cleanup));
+            }
         }
     }
     let tx_path = paths.transaction_path();
@@ -351,6 +376,16 @@ pub fn list_stored_releases(
     active_release_id: Option<&str>,
     verify_hashes: bool,
 ) -> Result<Vec<StoredReleaseSummary>> {
+    list_stored_releases_with_options(paths, active_release_id, verify_hashes, true)
+}
+
+/// Enumerate stored releases with explicit control over recursive directory size calculation.
+pub(crate) fn list_stored_releases_with_options(
+    paths: &WorkspacePaths,
+    active_release_id: Option<&str>,
+    verify_hashes: bool,
+    compute_sizes: bool,
+) -> Result<Vec<StoredReleaseSummary>> {
     let dir = versions_dir(paths);
     let meta = match fs::symlink_metadata(&dir) {
         Ok(m) => m,
@@ -387,6 +422,7 @@ pub fn list_stored_releases(
             &entry_path,
             active_release_id,
             verify_hashes,
+            compute_sizes,
         ));
     }
 
@@ -418,6 +454,7 @@ fn inspect_stored_release_dir(
     entry_path: &Path,
     active_release_id: Option<&str>,
     verify_hashes: bool,
+    compute_sizes: bool,
 ) -> StoredReleaseSummary {
     let mut issues = Vec::new();
     let created_epoch_secs = fs::symlink_metadata(entry_path)
@@ -425,7 +462,11 @@ fn inspect_stored_release_dir(
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
-    let total_bytes = dir_size_bytes(entry_path).unwrap_or(0);
+    let total_bytes = if compute_sizes {
+        dir_size_bytes(entry_path).unwrap_or(0)
+    } else {
+        0
+    };
     let active = active_release_id.is_some_and(|a| a == dir_name);
 
     let meta = match fs::symlink_metadata(entry_path) {
@@ -515,49 +556,45 @@ fn inspect_stored_release_dir(
     }
 }
 
-/// Resolve a stored release cleanly by full ID, unambiguous hex prefix, or `--version`.
-pub fn resolve_stored_release(
+/// Resolve a stored release cleanly by full ID, unambiguous hex prefix, or version string.
+pub(crate) fn resolve_stored_release(
     paths: &WorkspacePaths,
-    id_or_prefix: Option<&str>,
-    version: Option<&str>,
+    id_or_version: &str,
     active_release_id: Option<&str>,
 ) -> Result<StoredReleaseHandle> {
+    let trimmed = id_or_version.trim();
+    if trimmed.is_empty() {
+        return Err(CfmsError::InvalidArgument(
+            "Stored release selector must not be empty".to_string(),
+        ));
+    }
     let summaries = list_stored_releases(paths, active_release_id, true)?;
-    let matches: Vec<StoredReleaseSummary> = if let Some(raw_id) = id_or_prefix {
-        let needle = raw_id.trim().to_ascii_lowercase();
-        if needle.len() < 6 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CfmsError::InvalidArgument(format!(
-                "Invalid release ID or prefix '{raw_id}' (expected at least 6 hexadecimal characters)"
-            )));
-        }
-        if let Some(exact) = summaries.iter().find(|s| s.release_id == needle) {
+    let needle_lower = trimmed.to_ascii_lowercase();
+    let looks_like_hex_id =
+        needle_lower.len() >= 6 && needle_lower.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let matches: Vec<StoredReleaseSummary> = if looks_like_hex_id {
+        if let Some(exact) = summaries.iter().find(|s| s.release_id == needle_lower) {
             vec![exact.clone()]
         } else {
             summaries
                 .iter()
-                .filter(|s| s.release_id.starts_with(&needle))
+                .filter(|s| s.release_id.starts_with(&needle_lower))
                 .cloned()
                 .collect()
         }
-    } else if let Some(req_ver) = version {
-        let trimmed = req_ver.trim().trim_start_matches('v');
+    } else {
+        let ver_needle = trimmed.trim_start_matches('v');
         summaries
             .iter()
-            .filter(|s| s.version.as_deref() == Some(trimmed))
+            .filter(|s| s.version.as_deref() == Some(ver_needle))
             .cloned()
             .collect()
-    } else {
-        return Err(CfmsError::InvalidArgument(
-            "Provide a stored release ID/prefix or `--version`".to_string(),
-        ));
     };
 
     if matches.is_empty() {
         return Err(CfmsError::Deployment(format!(
-            "No stored snapshot matching {} found under '{}'",
-            id_or_prefix
-                .map(|id| format!("ID/prefix '{id}'"))
-                .unwrap_or_else(|| format!("version '{}'", version.unwrap_or(""))),
+            "No stored snapshot matching '{trimmed}' found under '{}'",
             versions_dir(paths).display()
         )));
     }
@@ -619,6 +656,7 @@ pub fn snapshot_active_release(
             &final_dir,
             Some(&validated.release_id),
             true,
+            false,
         );
         if existing_summary.healthy {
             let state_dir = final_dir.join(STATE_DIRNAME);

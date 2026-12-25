@@ -1,7 +1,7 @@
 //! Streaming transactional `cfms-ctl backup import` implementation.
 //!
 //! Decrypts Chunk 0 upfront to validate header/schema compatibility, initializes blank targets
-//! or enforces an empty existing schema, streams rows into a single [`TargetTx`] and blobs
+//! or enforces an empty existing schema, streams rows into a single `TargetTx` and blobs
 //! directly through `.cfms-import-part-*` staged writes, and performs multi-resource rollback
 //! across database schema, storage files, `config.toml`, and `init` marker on any failure.
 
@@ -292,14 +292,16 @@ pub async fn run_import(ctx: &AppContext, args: BackupImportArgs) -> Result<()> 
 
     let pb = backup_progress_bar(ctx.ui.format(), manifest.table_order.len() as u64 + 1);
     let import_res = execute_transactional_import(
-        &pool,
-        &storage,
-        &mut config,
-        &target_ir,
-        &manifest,
+        ImportRuntime {
+            pool: &pool,
+            storage: &storage,
+            config: &mut config,
+            target_ir: &target_ir,
+            manifest: &manifest,
+            guard: &mut guard,
+            pb: &pb,
+        },
         archive,
-        &mut guard,
-        &pb,
     )
     .await;
     pb.finish_and_clear();
@@ -344,6 +346,7 @@ pub async fn run_import(ctx: &AppContext, args: BackupImportArgs) -> Result<()> 
                     stats.warnings.push(w);
                 }
             }
+            let manifest = std::sync::Arc::try_unwrap(manifest).unwrap_or_else(|arc| (*arc).clone());
             let report = BackupImportReport {
                 archive_path: envelope.path,
                 target_endpoint,
@@ -414,17 +417,29 @@ async fn drain_commit_tasks(tasks: &mut JoinSet<Result<()>>) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ImportRuntime<'a> {
+    pool: &'a DbPool,
+    storage: &'a Arc<dyn StorageBackend>,
+    config: &'a mut ConfigDocument,
+    target_ir: &'a SchemaIr,
+    manifest: &'a ManifestHeader,
+    guard: &'a mut RollbackGuard,
+    pb: &'a indicatif::ProgressBar,
+}
+
 async fn execute_transactional_import<R: std::io::Read>(
-    pool: &DbPool,
-    storage: &Arc<dyn StorageBackend>,
-    config: &mut ConfigDocument,
-    target_ir: &SchemaIr,
-    manifest: &ManifestHeader,
+    runtime: ImportRuntime<'_>,
     mut archive: VerifiedArchiveReader<R>,
-    guard: &mut RollbackGuard,
-    pb: &indicatif::ProgressBar,
 ) -> Result<ImportStats> {
+    let ImportRuntime {
+        pool,
+        storage,
+        config,
+        target_ir,
+        manifest,
+        guard,
+        pb,
+    } = runtime;
     let mut tx = TargetTx::begin(pool).await?;
     let mut active_staged_blob: Option<(u64, String, Box<dyn StagedStorageWriter>)> = None;
     let mut commit_tasks: JoinSet<Result<()>> = JoinSet::new();
@@ -544,7 +559,6 @@ async fn execute_transactional_import<R: std::io::Read>(
                     completed_blob_paths.insert(blob_id, storage_path);
                     blob_bytes += size;
                 }
-                VerifiedArchiveEvent::MissingInactiveFile => {}
                 VerifiedArchiveEvent::FileEntry(entry) => {
                     let src_path = completed_blob_paths.get(&entry.blob_id).ok_or_else(|| {
                         CfmsError::ArchiveIntegrity(format!(
@@ -621,7 +635,9 @@ async fn execute_transactional_import<R: std::io::Read>(
         if let Some((_, _, staged)) = active_staged_blob.take() {
             let _ = staged.abort().await;
         }
-        commit_tasks.abort_all();
+        // Drain in-flight commit tasks rather than aborting them mid-flight so any object that
+        // already persisted in S3 completes `tracker.record_written(...)` and is reliably deleted
+        // by `guard.rollback()`.
         while commit_tasks.join_next().await.is_some() {}
     }
 

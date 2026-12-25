@@ -16,13 +16,14 @@ use crate::db::options::list_options;
 use crate::ui::UiConsole;
 
 /// `argon2-cffi` 25.1.0 `PasswordHasher()` default memory cost in KiB (64 MiB).
-pub const ARGON2_MEMORY_KIB: u32 = 65_536;
+const ARGON2_MEMORY_KIB: u32 = 65_536;
 /// `argon2-cffi` 25.1.0 `PasswordHasher()` default iterations.
-pub const ARGON2_TIME_COST: u32 = 3;
+const ARGON2_TIME_COST: u32 = 3;
 /// `argon2-cffi` 25.1.0 `PasswordHasher()` default parallelism lanes.
-pub const ARGON2_PARALLELISM: u32 = 4;
+const ARGON2_PARALLELISM: u32 = 4;
 /// `argon2-cffi` 25.1.0 `PasswordHasher()` default output hash length in bytes.
-pub const ARGON2_OUTPUT_LEN: usize = 32;
+const ARGON2_OUTPUT_LEN: usize = 32;
+const MAX_STDIN_PASSWORD_BYTES: usize = 16 * 1024;
 
 const DEFAULT_MIN_LENGTH: usize = 8;
 const DEFAULT_MAX_LENGTH: usize = 32;
@@ -144,7 +145,7 @@ impl PasswordPolicyConfig {
     }
 
     /// Verify policy bounds and compile all regex rules.
-    pub fn ensure_consistent(&self) -> Result<Vec<(String, Regex)>> {
+    fn ensure_consistent(&self) -> Result<Vec<(String, Regex)>> {
         if self.passwd_min_length == 0 {
             return Err(CfmsError::Config(
                 "Invalid security.password policy: passwd_min_length must be >= 1".to_string(),
@@ -300,7 +301,14 @@ pub async fn read_explicit_password_input(
     if args.password_stdin {
         let secret = tokio::task::spawn_blocking(|| -> Result<Zeroizing<String>> {
             let mut buf = Zeroizing::new(String::new());
-            std::io::stdin().read_to_string(&mut buf)?;
+            std::io::stdin()
+                .take((MAX_STDIN_PASSWORD_BYTES + 1) as u64)
+                .read_to_string(&mut buf)?;
+            if buf.len() > MAX_STDIN_PASSWORD_BYTES {
+                return Err(CfmsError::InvalidArgument(format!(
+                    "Password received on stdin exceeds maximum allowed size ({MAX_STDIN_PASSWORD_BYTES} bytes)"
+                )));
+            }
             let stripped = buf
                 .strip_suffix("\r\n")
                 .or_else(|| buf.strip_suffix('\n'))

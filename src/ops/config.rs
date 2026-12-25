@@ -22,7 +22,7 @@ const MAX_JSON_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Report returned by `cfms-ctl config fill-pepper`.
 #[derive(Debug, Clone, Serialize)]
-pub struct PepperFillReport {
+struct PepperFillReport {
     pub config_path: String,
     pub backup_path: Option<String>,
     pub updated: bool,
@@ -51,7 +51,7 @@ impl CommandReport for PepperFillReport {
 
 /// Report returned by `cfms-ctl config sync-template`.
 #[derive(Debug, Clone, Serialize)]
-pub struct ConfigSyncReport {
+struct ConfigSyncReport {
     pub config_path: String,
     pub template_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +106,7 @@ impl CommandReport for ConfigSyncReport {
         }
 
         if self.check_only {
-            if !self.changed {
+            if !self.changed && self.conflicts.is_empty() {
                 ui.print_success("config.toml is synchronized with the template.");
             }
             return;
@@ -117,15 +117,20 @@ impl CommandReport for ConfigSyncReport {
                 "Synchronized {}. Backup: {backup}",
                 self.config_path
             ));
-        } else if !self.changed {
+        } else if !self.changed && self.conflicts.is_empty() {
             ui.print_success("config.toml is already synchronized with the template.");
+        } else if !self.conflicts.is_empty() {
+            ui.print_warning(&format!(
+                "config.toml has {} unresolved 3-way merge conflict(s); review manually.",
+                self.conflicts.len()
+            ));
         }
     }
 }
 
 /// Report returned by `cfms-ctl config options list`.
 #[derive(Debug, Clone, Serialize)]
-pub struct OptionsListReport {
+struct OptionsListReport {
     pub namespace_filter: Option<String>,
     pub options: Vec<ResolvedOptionRecord>,
 }
@@ -172,9 +177,9 @@ impl CommandReport for OptionsListReport {
     }
 }
 
-/// Report returned by `cfms-ctl config options get`, `set`, and `reset`.
+/// Report returned by `cfms-ctl config options get` and `set`.
 #[derive(Debug, Clone, Serialize)]
-pub struct OptionItemReport {
+struct OptionItemReport {
     #[serde(flatten)]
     pub option: ResolvedOptionRecord,
 }
@@ -214,7 +219,7 @@ impl CommandReport for OptionItemReport {
 
 /// Report returned by `cfms-ctl config options set-many`.
 #[derive(Debug, Clone, Serialize)]
-pub struct OptionsBatchReport {
+struct OptionsBatchReport {
     pub namespace: String,
     pub updated: BTreeMap<String, ResolvedOptionRecord>,
 }
@@ -266,11 +271,21 @@ fn handle_fill_pepper(ctx: &AppContext) -> Result<()> {
         ));
     }
 
-    let has_pepper = doc
+    let existing_pepper = doc
         .document()
         .get("security")
         .and_then(|v| v.as_table_like())
-        .and_then(|t| t.get("pepper"))
+        .and_then(|t| t.get("pepper"));
+
+    if let Some(item) = existing_pepper
+        && item.as_str().is_none()
+    {
+        return Err(CfmsError::Config(
+            "Configuration key 'security.pepper' must be a string".to_string(),
+        ));
+    }
+
+    let has_pepper = existing_pepper
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
 
@@ -322,11 +337,6 @@ fn handle_sync_template(ctx: &AppContext, args: ConfigSyncTemplateArgs) -> Resul
             "--check cannot be combined with --yes".to_string(),
         ));
     }
-    if args.prune && !args.remove.is_empty() {
-        return Err(CfmsError::InvalidArgument(
-            "--prune cannot be combined with --remove".to_string(),
-        ));
-    }
 
     let paths = ctx.resolve_paths()?;
     let template_path = match &args.template {
@@ -373,15 +383,16 @@ fn handle_sync_template(ctx: &AppContext, args: ConfigSyncTemplateArgs) -> Resul
     };
 
     if args.check {
-        if report.changed {
+        if report.changed || !report.conflicts.is_empty() {
             if ctx.ui.format() == OutputFormat::Human {
                 report.render_human(&ctx.ui);
             }
             return Err(CfmsError::Config(format!(
-                "config.toml is out of sync with template ({} to add, {} to update, {} to remove)",
+                "config.toml is out of sync with template ({} to add, {} to update, {} to remove, {} conflict(s))",
                 report.added_paths.len(),
                 report.updated_paths.len(),
-                report.removed_paths.len()
+                report.removed_paths.len(),
+                report.conflicts.len(),
             )));
         }
         ctx.ui.render(&report);
@@ -417,7 +428,9 @@ async fn handle_options(ctx: &AppContext, cmd: OptionsCommand) -> Result<()> {
     match cmd {
         OptionsCommand::List(args) => {
             let pool = ctx.connect_db(&paths).await?;
-            let options = list_options(&pool, args.namespace.as_deref()).await?;
+            let res = list_options(&pool, args.namespace.as_deref()).await;
+            pool.close().await;
+            let options = res?;
             let report = OptionsListReport {
                 namespace_filter: args.namespace,
                 options,
@@ -427,7 +440,9 @@ async fn handle_options(ctx: &AppContext, cmd: OptionsCommand) -> Result<()> {
         }
         OptionsCommand::Get(args) => {
             let pool = ctx.connect_db(&paths).await?;
-            let option = get_option(&pool, &args.namespace, &args.option_key).await?;
+            let res = get_option(&pool, &args.namespace, &args.option_key).await;
+            pool.close().await;
+            let option = res?;
             ctx.ui.render(&OptionItemReport { option });
             Ok(())
         }
@@ -442,7 +457,9 @@ async fn handle_options(ctx: &AppContext, cmd: OptionsCommand) -> Result<()> {
                     expected_revision: args.expected_revision,
                 },
             );
-            let mut updated = write_options_batch(&pool, &args.namespace, updates).await?;
+            let res = write_options_batch(&pool, &args.namespace, updates).await;
+            pool.close().await;
+            let mut updated = res?;
             let option = updated.remove(&args.option_key).ok_or_else(|| {
                 CfmsError::Database(format!(
                     "Failed to retrieve updated option {}/{}",
@@ -455,7 +472,9 @@ async fn handle_options(ctx: &AppContext, cmd: OptionsCommand) -> Result<()> {
         OptionsCommand::SetMany(args) => {
             let updates = read_many_options_json(&args.payload_file)?;
             let pool = ctx.connect_db(&paths).await?;
-            let updated = write_options_batch(&pool, &args.namespace, updates).await?;
+            let res = write_options_batch(&pool, &args.namespace, updates).await;
+            pool.close().await;
+            let updated = res?;
             let report = OptionsBatchReport {
                 namespace: args.namespace,
                 updated,
@@ -488,7 +507,7 @@ fn read_json_payload_text(path: &Path) -> Result<String> {
 }
 
 /// Read and parse a single-option JSON value from `path`.
-pub fn read_single_option_json(path: &Path) -> Result<Value> {
+fn read_single_option_json(path: &Path) -> Result<Value> {
     let raw = read_json_payload_text(path)?;
     serde_json::from_str::<Value>(&raw).map_err(|e| {
         CfmsError::Config(format!(
@@ -499,7 +518,7 @@ pub fn read_single_option_json(path: &Path) -> Result<Value> {
 }
 
 /// Parse a `set-many` JSON payload strictly (`{ "<option_key>": { "value": ..., "expected_revision": <u64> } }`).
-pub fn parse_set_many_payload(raw_json: &str) -> Result<BTreeMap<String, OptionUpdateInput>> {
+fn parse_set_many_payload(raw_json: &str) -> Result<BTreeMap<String, OptionUpdateInput>> {
     let root: Value = serde_json::from_str(raw_json)
         .map_err(|e| CfmsError::Config(format!("Invalid options update JSON: {e}")))?;
     let Some(obj) = root.as_object() else {
@@ -561,7 +580,7 @@ pub fn parse_set_many_payload(raw_json: &str) -> Result<BTreeMap<String, OptionU
 }
 
 /// Read and parse a `set-many` JSON file from `path`.
-pub fn read_many_options_json(path: &Path) -> Result<BTreeMap<String, OptionUpdateInput>> {
+fn read_many_options_json(path: &Path) -> Result<BTreeMap<String, OptionUpdateInput>> {
     let raw = read_json_payload_text(path)?;
     parse_set_many_payload(&raw)
 }

@@ -7,13 +7,15 @@ pub mod policy;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::ProgressBar;
 use serde::Serialize;
 use crate::cli::audit::{
     AuditCommand, AuditExportArgs, AuditInspectArgs, AuditPurgeArgs, AuditVerifyArgs,
 };
 use crate::core::error::{CfmsError, Result};
+use crate::core::time::{format_unix_utc, now_unix_seconds};
 use crate::ops::AppContext;
+use crate::ui::report::create_progress_bar;
 use crate::ui::{
     CommandReport, KeyValueTable, OutputFormat, UiConsole, confirm_or_abort, styled_table,
 };
@@ -24,7 +26,7 @@ use db::{
     AuditDbInspectStats, CompiledAuditFilter, compile_filter, delete_id_batch,
     dialect_delete_chunk_cap, inspect_audit_entries, preflight_audit_schema, stream_export_entries,
 };
-use filter::{CutoffMode, ResolvedAuditFilter, format_unix_utc, validate_filter_syntax};
+use filter::{CutoffMode, ResolvedAuditFilter, validate_filter_syntax};
 use policy::AuditRetentionPolicy;
 
 const SENSITIVE_ARCHIVE_NOTICE: &str = "Audit archives preserve target/data/remote_address metadata as plaintext JSONL (or Zstd-compressed JSONL); protect exported files accordingly.";
@@ -402,37 +404,42 @@ pub async fn inspect_audit(ctx: &AppContext, args: &AuditInspectArgs) -> Result<
 
     let paths = ctx.resolve_paths()?;
     let pool = ctx.connect_db(&paths).await?;
-    preflight_audit_schema(&pool).await?;
+    let res = async {
+        preflight_audit_schema(&pool).await?;
 
-    let policy = AuditRetentionPolicy::load(&pool).await?;
-    let filter = ResolvedAuditFilter::from_args(
-        &args.filter,
-        args.all,
-        Some(policy),
-        now_unix_seconds(),
-    )?;
-    let compiled = compile_filter(&pool, &filter).await?;
-    let stats = inspect_audit_entries(&pool, &compiled).await?;
-    let warnings = build_warnings(&compiled, None);
+        let policy = AuditRetentionPolicy::load(&pool).await?;
+        let filter = ResolvedAuditFilter::from_args(
+            &args.filter,
+            args.all,
+            Some(policy),
+            now_unix_seconds(),
+        )?;
+        let compiled = compile_filter(&pool, &filter).await?;
+        let stats = inspect_audit_entries(&pool, &compiled).await?;
+        let warnings = build_warnings(&compiled, None);
 
-    Ok(AuditInspectReport {
-        matched_entries: stats.matched_entries,
-        cutoff_mode: filter.cutoff_mode,
-        cutoff_timestamp: filter.before_unix,
-        cutoff_utc: filter.before_utc,
-        after_timestamp: filter.after_unix,
-        after_utc: filter.after_utc,
-        retention_days: Some(policy.retention_days),
-        batch_size: policy.batch_size,
-        oldest_logged_time: stats.oldest_logged_time,
-        oldest_utc: stats.oldest_logged_time.map(format_unix_utc),
-        newest_logged_time: stats.newest_logged_time,
-        newest_utc: stats.newest_logged_time.map(format_unix_utc),
-        by_action: stats.by_action,
-        by_result: stats.by_result,
-        unresolved_usernames: compiled.unresolved_usernames,
-        warnings,
-    })
+        Ok(AuditInspectReport {
+            matched_entries: stats.matched_entries,
+            cutoff_mode: filter.cutoff_mode,
+            cutoff_timestamp: filter.before_unix,
+            cutoff_utc: filter.before_utc,
+            after_timestamp: filter.after_unix,
+            after_utc: filter.after_utc,
+            retention_days: Some(policy.retention_days),
+            batch_size: policy.batch_size,
+            oldest_logged_time: stats.oldest_logged_time,
+            oldest_utc: stats.oldest_logged_time.map(format_unix_utc),
+            newest_logged_time: stats.newest_logged_time,
+            newest_utc: stats.newest_logged_time.map(format_unix_utc),
+            by_action: stats.by_action,
+            by_result: stats.by_result,
+            unresolved_usernames: compiled.unresolved_usernames,
+            warnings,
+        })
+    }
+    .await;
+    pool.close().await;
+    res
 }
 
 /// Stream matching entries to a new atomic JSONL/Zstd export file without acquiring `server.lock`.
@@ -442,50 +449,56 @@ pub async fn export_audit(ctx: &AppContext, args: &AuditExportArgs) -> Result<Au
 
     let paths = ctx.resolve_paths()?;
     let pool = ctx.connect_db(&paths).await?;
-    preflight_audit_schema(&pool).await?;
+    let res = async {
+        preflight_audit_schema(&pool).await?;
 
-    let policy = if args.all || args.filter.before.is_some() {
-        None
-    } else {
-        Some(AuditRetentionPolicy::load(&pool).await?)
-    };
-    let filter = ResolvedAuditFilter::from_args(
-        &args.filter,
-        args.all,
-        policy,
-        now_unix_seconds(),
-    )?;
-    let compiled = compile_filter(&pool, &filter).await?;
-    let warnings = build_warnings(&compiled, None);
+        let policy = if args.all || args.filter.before.is_some() {
+            None
+        } else {
+            Some(AuditRetentionPolicy::load(&pool).await?)
+        };
+        let filter = ResolvedAuditFilter::from_args(
+            &args.filter,
+            args.all,
+            policy,
+            now_unix_seconds(),
+        )?;
+        let compiled = compile_filter(&pool, &filter).await?;
+        let warnings = build_warnings(&compiled, None);
 
-    let mut writer = StagedArchiveWriter::new(&args.output_path, args.compress)?;
-    let pb = export_progress_bar(ctx.ui.format(), None);
-    stream_export_entries(&pool, &compiled, &mut writer, Some(&pb)).await?;
-    pb.finish_and_clear();
+        let mut writer = StagedArchiveWriter::new(&args.output_path, args.compress)?;
+        let pb = export_progress_bar(ctx.ui.format(), None);
+        let export_res = stream_export_entries(&pool, &compiled, &mut writer, Some(&pb)).await;
+        pb.finish_and_clear();
+        export_res?;
 
-    let stats = tokio::task::spawn_blocking(move || writer.finish_and_persist(None))
-        .await
-        .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
+        let stats = tokio::task::spawn_blocking(move || writer.finish_and_persist(None))
+            .await
+            .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
 
-    Ok(AuditExportReport {
-        output_path: args.output_path.display().to_string(),
-        compressed: stats.compressed,
-        exported_entries: stats.record_count,
-        archive_bytes: stats.archive_bytes,
-        archive_sha256: stats.archive_sha256,
-        cutoff_mode: filter.cutoff_mode,
-        cutoff_timestamp: filter.before_unix,
-        cutoff_utc: filter.before_utc,
-        after_timestamp: filter.after_unix,
-        after_utc: filter.after_utc,
-        oldest_logged_time: stats.oldest_logged_time,
-        oldest_utc: stats.oldest_logged_time.map(format_unix_utc),
-        newest_logged_time: stats.newest_logged_time,
-        newest_utc: stats.newest_logged_time.map(format_unix_utc),
-        unresolved_usernames: compiled.unresolved_usernames,
-        warnings,
-        sensitive_data_notice: SENSITIVE_ARCHIVE_NOTICE.to_string(),
-    })
+        Ok(AuditExportReport {
+            output_path: args.output_path.display().to_string(),
+            compressed: stats.compressed,
+            exported_entries: stats.record_count,
+            archive_bytes: stats.archive_bytes,
+            archive_sha256: stats.archive_sha256,
+            cutoff_mode: filter.cutoff_mode,
+            cutoff_timestamp: filter.before_unix,
+            cutoff_utc: filter.before_utc,
+            after_timestamp: filter.after_unix,
+            after_utc: filter.after_utc,
+            oldest_logged_time: stats.oldest_logged_time,
+            oldest_utc: stats.oldest_logged_time.map(format_unix_utc),
+            newest_logged_time: stats.newest_logged_time,
+            newest_utc: stats.newest_logged_time.map(format_unix_utc),
+            unresolved_usernames: compiled.unresolved_usernames,
+            warnings,
+            sensitive_data_notice: SENSITIVE_ARCHIVE_NOTICE.to_string(),
+        })
+    }
+    .await;
+    pool.close().await;
+    res
 }
 
 /// Preview (`--dry-run`) or lock-protected archive-then-purge expired `audit_entries` rows.
@@ -512,50 +525,135 @@ pub async fn purge_audit(ctx: &AppContext, args: &AuditPurgeArgs) -> Result<Audi
     };
 
     let pool = ctx.connect_db(&paths).await?;
-    preflight_audit_schema(&pool).await?;
+    let res = async {
+        preflight_audit_schema(&pool).await?;
 
-    let policy = AuditRetentionPolicy::load(&pool).await?;
-    let filter = ResolvedAuditFilter::from_args(
-        &args.filter,
-        false,
-        Some(policy),
-        now_unix_seconds(),
-    )?;
-    let compiled = compile_filter(&pool, &filter).await?;
-    let inspect = inspect_audit_entries(&pool, &compiled).await?;
-    let effective_chunk_size = usize::try_from(policy.batch_size)
-        .unwrap_or(usize::MAX)
-        .min(dialect_delete_chunk_cap(pool.kind()));
-    let mut warnings = build_warnings(
-        &compiled,
-        if effective_chunk_size as u64 != policy.batch_size {
-            Some(format!(
-                "Configured retention batch_size ({}) exceeds safe bind cap for {}; deleting in batches of {effective_chunk_size}.",
-                policy.batch_size,
-                pool.kind()
-            ))
-        } else {
-            None
-        },
-    );
+        let policy = AuditRetentionPolicy::load(&pool).await?;
+        let filter = ResolvedAuditFilter::from_args(
+            &args.filter,
+            false,
+            Some(policy),
+            now_unix_seconds(),
+        )?;
+        let compiled = compile_filter(&pool, &filter).await?;
+        let inspect = inspect_audit_entries(&pool, &compiled).await?;
+        let effective_chunk_size = usize::try_from(policy.batch_size)
+            .unwrap_or(usize::MAX)
+            .min(dialect_delete_chunk_cap(pool.kind()));
+        let mut warnings = build_warnings(
+            &compiled,
+            if effective_chunk_size as u64 != policy.batch_size {
+                Some(format!(
+                    "Configured retention batch_size ({}) exceeds safe bind cap for {}; deleting in batches of {effective_chunk_size}.",
+                    policy.batch_size,
+                    pool.kind()
+                ))
+            } else {
+                None
+            },
+        );
 
-    if args.dry_run || inspect.matched_entries == 0 {
-        if !args.dry_run && inspect.matched_entries == 0 {
-            warnings.push(
-                "No audit entries matched; archive file was not created and no rows were deleted."
-                    .to_string(),
-            );
+        if args.dry_run || inspect.matched_entries == 0 {
+            if !args.dry_run && inspect.matched_entries == 0 {
+                warnings.push(
+                    "No audit entries matched; archive file was not created and no rows were deleted."
+                        .to_string(),
+                );
+            }
+            return Ok(AuditPurgeReport {
+                dry_run: args.dry_run,
+                archive_path: None,
+                compressed: args.compress,
+                matched_entries: inspect.matched_entries,
+                archived_entries: 0,
+                deleted_entries: 0,
+                batches_executed: 0,
+                archive_bytes: None,
+                archive_sha256: None,
+                cutoff_mode: filter.cutoff_mode,
+                cutoff_timestamp: filter.before_unix,
+                cutoff_utc: filter.before_utc,
+                after_timestamp: filter.after_unix,
+                after_utc: filter.after_utc,
+                retention_days: Some(policy.retention_days),
+                batch_size: policy.batch_size,
+                oldest_logged_time: inspect.oldest_logged_time,
+                oldest_utc: inspect.oldest_logged_time.map(format_unix_utc),
+                newest_logged_time: inspect.newest_logged_time,
+                newest_utc: inspect.newest_logged_time.map(format_unix_utc),
+                by_action: inspect.by_action,
+                by_result: inspect.by_result,
+                unresolved_usernames: compiled.unresolved_usernames,
+                warnings,
+                sensitive_data_notice: SENSITIVE_ARCHIVE_NOTICE.to_string(),
+            });
         }
-        return Ok(AuditPurgeReport {
-            dry_run: args.dry_run,
-            archive_path: None,
-            compressed: args.compress,
+
+        let archive_path = archive_path.expect("checked above when not dry-run");
+        confirm_purge(&ctx.ui, &inspect, &filter, &archive_path, ctx.global.yes)?;
+
+        let mut writer = StagedArchiveWriter::new(&archive_path, args.compress)?;
+        let pb = export_progress_bar(ctx.ui.format(), Some(inspect.matched_entries));
+        pb.set_message("Archiving audit entries");
+        let stream_res = stream_export_entries(&pool, &compiled, &mut writer, Some(&pb)).await;
+        pb.finish_and_clear();
+        stream_res?;
+
+        let expected = inspect.matched_entries;
+        let write_stats = tokio::task::spawn_blocking(move || writer.finish_and_persist(Some(expected)))
+            .await
+            .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
+
+        // Verify full persisted archive readability & digest before deleting any DB rows.
+        let verify_path = archive_path.clone();
+        let verified = tokio::task::spawn_blocking(move || verify_archive_file(&verify_path))
+            .await
+            .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
+        if verified.verified_entries != write_stats.record_count
+            || verified.archive_sha256 != write_stats.archive_sha256
+        {
+            return Err(CfmsError::ArchiveIntegrity(format!(
+                "Archive verification mismatch on '{}'; aborting purge before deleting database rows",
+                archive_path.display()
+            )));
+        }
+
+        let mut id_reader = ArchiveIdBatchReader::open(&archive_path)?;
+        let del_pb = export_progress_bar(ctx.ui.format(), Some(write_stats.record_count));
+        del_pb.set_message("Deleting archived audit entries");
+        let mut deleted_entries: u64 = 0;
+        let mut batches_executed: u64 = 0;
+        let del_res = async {
+            while let Some(id_batch) = id_reader.next_batch(effective_chunk_size)? {
+                let deleted = delete_id_batch(&pool, &id_batch).await?;
+                deleted_entries = deleted_entries.saturating_add(deleted);
+                batches_executed = batches_executed.saturating_add(1);
+                del_pb.inc(id_batch.len() as u64);
+            }
+            Ok::<(), CfmsError>(())
+        }
+        .await;
+        del_pb.finish_and_clear();
+        del_res?;
+
+        if deleted_entries != write_stats.record_count {
+            return Err(CfmsError::Database(format!(
+                "Expected to delete {} archived audit entries, deleted {deleted_entries}; archive '{}' was preserved",
+                write_stats.record_count,
+                archive_path.display()
+            )));
+        }
+
+        Ok(AuditPurgeReport {
+            dry_run: false,
+            archive_path: Some(archive_path.display().to_string()),
+            compressed: write_stats.compressed,
             matched_entries: inspect.matched_entries,
-            archived_entries: 0,
-            deleted_entries: 0,
-            batches_executed: 0,
-            archive_bytes: None,
-            archive_sha256: None,
+            archived_entries: write_stats.record_count,
+            deleted_entries,
+            batches_executed,
+            archive_bytes: Some(write_stats.archive_bytes),
+            archive_sha256: Some(write_stats.archive_sha256),
             cutoff_mode: filter.cutoff_mode,
             cutoff_timestamp: filter.before_unix,
             cutoff_utc: filter.before_utc,
@@ -572,86 +670,11 @@ pub async fn purge_audit(ctx: &AppContext, args: &AuditPurgeArgs) -> Result<Audi
             unresolved_usernames: compiled.unresolved_usernames,
             warnings,
             sensitive_data_notice: SENSITIVE_ARCHIVE_NOTICE.to_string(),
-        });
+        })
     }
-
-    let archive_path = archive_path.expect("checked above when not dry-run");
-    confirm_purge(&ctx.ui, &inspect, &filter, &archive_path, ctx.global.yes)?;
-
-    let mut writer = StagedArchiveWriter::new(&archive_path, args.compress)?;
-    let pb = export_progress_bar(ctx.ui.format(), Some(inspect.matched_entries));
-    pb.set_message("Archiving audit entries");
-    stream_export_entries(&pool, &compiled, &mut writer, Some(&pb)).await?;
-    pb.finish_and_clear();
-
-    let expected = inspect.matched_entries;
-    let write_stats = tokio::task::spawn_blocking(move || writer.finish_and_persist(Some(expected)))
-        .await
-        .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
-
-    // Verify full persisted archive readability & digest before deleting any DB rows.
-    let verify_path = archive_path.clone();
-    let verified = tokio::task::spawn_blocking(move || verify_archive_file(&verify_path))
-        .await
-        .map_err(|e| CfmsError::Io(std::io::Error::other(e.to_string())))??;
-    if verified.verified_entries != write_stats.record_count
-        || verified.archive_sha256 != write_stats.archive_sha256
-    {
-        return Err(CfmsError::ArchiveIntegrity(format!(
-            "Archive verification mismatch on '{}'; aborting purge before deleting database rows",
-            archive_path.display()
-        )));
-    }
-
-    let mut id_reader = ArchiveIdBatchReader::open(&archive_path)?;
-    let del_pb = export_progress_bar(ctx.ui.format(), Some(write_stats.record_count));
-    del_pb.set_message("Deleting archived audit entries");
-    let mut deleted_entries: u64 = 0;
-    let mut batches_executed: u64 = 0;
-    while let Some(id_batch) = id_reader.next_batch(effective_chunk_size)? {
-        let deleted = delete_id_batch(&pool, &id_batch).await?;
-        deleted_entries = deleted_entries.saturating_add(deleted);
-        batches_executed = batches_executed.saturating_add(1);
-        del_pb.inc(id_batch.len() as u64);
-    }
-    del_pb.finish_and_clear();
+    .await;
     pool.close().await;
-
-    if deleted_entries != write_stats.record_count {
-        return Err(CfmsError::Database(format!(
-            "Expected to delete {} archived audit entries, deleted {deleted_entries}; archive '{}' was preserved",
-            write_stats.record_count,
-            archive_path.display()
-        )));
-    }
-
-    Ok(AuditPurgeReport {
-        dry_run: false,
-        archive_path: Some(archive_path.display().to_string()),
-        compressed: write_stats.compressed,
-        matched_entries: inspect.matched_entries,
-        archived_entries: write_stats.record_count,
-        deleted_entries,
-        batches_executed,
-        archive_bytes: Some(write_stats.archive_bytes),
-        archive_sha256: Some(write_stats.archive_sha256),
-        cutoff_mode: filter.cutoff_mode,
-        cutoff_timestamp: filter.before_unix,
-        cutoff_utc: filter.before_utc,
-        after_timestamp: filter.after_unix,
-        after_utc: filter.after_utc,
-        retention_days: Some(policy.retention_days),
-        batch_size: policy.batch_size,
-        oldest_logged_time: inspect.oldest_logged_time,
-        oldest_utc: inspect.oldest_logged_time.map(format_unix_utc),
-        newest_logged_time: inspect.newest_logged_time,
-        newest_utc: inspect.newest_logged_time.map(format_unix_utc),
-        by_action: inspect.by_action,
-        by_result: inspect.by_result,
-        unresolved_usernames: compiled.unresolved_usernames,
-        warnings,
-        sensitive_data_notice: SENSITIVE_ARCHIVE_NOTICE.to_string(),
-    })
+    res
 }
 
 /// Offline integrity, schema, ordering, and SHA-256 verification for an audit archive.
@@ -710,30 +733,12 @@ fn confirm_purge(
 }
 
 fn export_progress_bar(format: OutputFormat, len: Option<u64>) -> ProgressBar {
-    match format {
-        OutputFormat::Human => {
-            let bar = ProgressBar::with_draw_target(len, ProgressDrawTarget::stderr());
-            let style = if len.is_some() {
-                ProgressStyle::with_template(
-                    "{spinner:.cyan} [{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} ({msg})",
-                )
-            } else {
-                ProgressStyle::with_template(
-                    "{spinner:.cyan} [{elapsed_precise}] {pos} entries ({msg})",
-                )
-            }
-            .unwrap_or_else(|_| ProgressStyle::default_bar())
-            .progress_chars("=>-");
-            bar.set_style(style);
-            bar.set_message("Streaming audit entries");
-            bar
-        }
-        OutputFormat::Json => ProgressBar::hidden(),
-    }
-}
-
-fn now_unix_seconds() -> f64 {
-    crate::core::time::now_unix_seconds()
+    let template = if len.is_some() {
+        "{spinner:.cyan} [{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} ({msg})"
+    } else {
+        "{spinner:.cyan} [{elapsed_precise}] {pos} entries ({msg})"
+    };
+    create_progress_bar(format, len, template, "Streaming audit entries")
 }
 
 #[cfg(test)]
@@ -827,31 +832,33 @@ mod tests {
             .expect("insert user");
             uid
         }
+    }
 
-        #[allow(clippy::too_many_arguments)]
-        async fn insert_entry(
-            &self,
-            id: &str,
-            action: &str,
-            user_id: Option<Uuid>,
-            target: Option<&str>,
-            data: Option<Value>,
-            result: i32,
-            remote_address: Option<&str>,
-            logged_time: f64,
-        ) {
-            let data_text = data.map(|v| serde_json::to_string(&v).unwrap());
+    struct AuditEntrySpec<'a> {
+        id: &'a str,
+        action: &'a str,
+        user_id: Option<Uuid>,
+        target: Option<&'a str>,
+        data: Option<Value>,
+        result: i32,
+        remote_address: Option<&'a str>,
+        logged_time: f64,
+    }
+
+    impl AuditTestEnv {
+        async fn insert_entry(&self, entry: AuditEntrySpec<'_>) {
+            let data_text = entry.data.map(|v| serde_json::to_string(&v).unwrap());
             sqlx::query(
                 "INSERT INTO audit_entries (id, action, user_id, target, data, result, remote_address, logged_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
-            .bind(id)
-            .bind(action)
-            .bind(user_id.map(|u| u.simple().to_string()))
-            .bind(target)
+            .bind(entry.id)
+            .bind(entry.action)
+            .bind(entry.user_id.map(|u| u.simple().to_string()))
+            .bind(entry.target)
             .bind(data_text)
-            .bind(result)
-            .bind(remote_address)
-            .bind(logged_time)
+            .bind(entry.result)
+            .bind(entry.remote_address)
+            .bind(entry.logged_time)
             .execute(self.sqlite())
             .await
             .expect("insert audit entry");
@@ -882,50 +889,50 @@ mod tests {
         let recent_ts = now - 5.0 * 86_400.0;
 
         // Two entries sharing exact `logged_time` to verify deterministic `(logged_time, id)` tie-break.
-        env.insert_entry(
-            "id_b",
-            "core.auth.login",
-            Some(alice),
-            Some("alice"),
-            Some(json!({"z": 1, "a": 9007199254740993_i64})),
-            200,
-            Some("10.0.0.1"),
-            old_ts,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "id_b",
+            action: "core.auth.login",
+            user_id: Some(alice),
+            target: Some("alice"),
+            data: Some(json!({"z": 1, "a": 9007199254740993_i64})),
+            result: 200,
+            remote_address: Some("10.0.0.1"),
+            logged_time: old_ts,
+        })
         .await;
-        env.insert_entry(
-            "id_a",
-            "core.auth.login",
-            Some(alice),
-            Some("alice"),
-            None,
-            403,
-            Some("10.0.0.2"),
-            old_ts,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "id_a",
+            action: "core.auth.login",
+            user_id: Some(alice),
+            target: Some("alice"),
+            data: None,
+            result: 403,
+            remote_address: Some("10.0.0.2"),
+            logged_time: old_ts,
+        })
         .await;
-        env.insert_entry(
-            "id_bob",
-            "core.file.download",
-            Some(bob),
-            Some("doc-1"),
-            Some(json!({"size": 42})),
-            200,
-            Some("10.0.0.3"),
-            old_ts + 10.0,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "id_bob",
+            action: "core.file.download",
+            user_id: Some(bob),
+            target: Some("doc-1"),
+            data: Some(json!({"size": 42})),
+            result: 200,
+            remote_address: Some("10.0.0.3"),
+            logged_time: old_ts + 10.0,
+        })
         .await;
         // Deleted user (user_id preserved as NULL by FK).
-        env.insert_entry(
-            "id_recent",
-            "core.auth.login",
-            None,
-            Some("recent-target"),
-            Some(json!({"note": "recent"})),
-            200,
-            Some("10.0.0.1"),
-            recent_ts,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "id_recent",
+            action: "core.auth.login",
+            user_id: None,
+            target: Some("recent-target"),
+            data: Some(json!({"note": "recent"})),
+            result: 200,
+            remote_address: Some("10.0.0.1"),
+            logged_time: recent_ts,
+        })
         .await;
 
         let ctx = env.ctx(OutputFormat::Json, false);
@@ -1226,38 +1233,38 @@ mod tests {
         let env = AuditTestEnv::new().await;
         let now = now_unix_seconds();
 
-        env.insert_entry(
-            "m1",
-            "login",
-            None,
-            Some("t1"),
-            Some(json!({"k": "v"})),
-            200,
-            Some("10.0.0.1"),
-            100.0,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "m1",
+            action: "login",
+            user_id: None,
+            target: Some("t1"),
+            data: Some(json!({"k": "v"})),
+            result: 200,
+            remote_address: Some("10.0.0.1"),
+            logged_time: 100.0,
+        })
         .await;
-        env.insert_entry(
-            "m2",
-            "logout",
-            None,
-            Some("t2"),
-            None,
-            403,
-            Some("10.0.0.2"),
-            200.0,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "m2",
+            action: "logout",
+            user_id: None,
+            target: Some("t2"),
+            data: None,
+            result: 403,
+            remote_address: Some("10.0.0.2"),
+            logged_time: 200.0,
+        })
         .await;
-        env.insert_entry(
-            "m3",
-            "login",
-            None,
-            Some("t2"),
-            None,
-            404,
-            Some("10.0.0.1"),
-            now - 10.0,
-        )
+        env.insert_entry(AuditEntrySpec {
+            id: "m3",
+            action: "login",
+            user_id: None,
+            target: Some("t2"),
+            data: None,
+            result: 404,
+            remote_address: Some("10.0.0.1"),
+            logged_time: now - 10.0,
+        })
         .await;
 
         let ctx = env.ctx(OutputFormat::Json, false);

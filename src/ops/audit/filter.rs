@@ -3,8 +3,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 use crate::core::time::{
-    format_rfc3339_utc_auto_si, format_unix_utc as format_unix_utc_core,
-    looks_like_naive_iso8601, parse_rfc3339,
+    format_rfc3339_utc_auto_si, format_unix_utc, looks_like_naive_iso8601, parse_rfc3339,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -168,12 +167,6 @@ pub fn parse_iso8601_timestamp(raw: &str, flag_name: &str) -> Result<(f64, Strin
 
     let utc = format_rfc3339_utc_auto_si(dt);
     Ok((unix, utc))
-}
-
-/// Format a finite Unix timestamp (seconds) as a compact UTC RFC 3339 string.
-#[must_use]
-pub fn format_unix_utc(unix_seconds: f64) -> String {
-    format_unix_utc_core(unix_seconds)
 }
 
 fn normalize_iso8601_with_offset(input: &str) -> Option<String> {

@@ -416,7 +416,7 @@ fn extract_permissions_enum(source: &str, path: &Path) -> Result<HashMap<String,
                 _ => continue,
             };
 
-            let Some(Expr::Name(name)) = Some(target_expr) else {
+            let Expr::Name(name) = target_expr else {
                 continue;
             };
             let member = name.id.as_str();

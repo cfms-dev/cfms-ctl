@@ -68,19 +68,12 @@ pub enum StorageProviderKind {
     S3,
 }
 
-impl StorageProviderKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::S3 => "s3",
-        }
-    }
-}
-
 impl fmt::Display for StorageProviderKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(match self {
+            Self::Local => "local",
+            Self::S3 => "s3",
+        })
     }
 }
 
@@ -94,20 +87,13 @@ pub enum S3AddressingStyle {
     Path,
 }
 
-impl S3AddressingStyle {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
+impl fmt::Display for S3AddressingStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::Auto => "auto",
             Self::Virtual => "virtual",
             Self::Path => "path",
-        }
-    }
-}
-
-impl fmt::Display for S3AddressingStyle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        })
     }
 }
 
@@ -240,7 +226,7 @@ impl DatabaseSectionConfig {
                         "Target SQLite configuration requires a non-empty database.file".to_string(),
                     ));
                 }
-                if file == ":memory:" {
+                if file.trim() == ":memory:" {
                     return Err(CfmsError::Config(
                         "An in-memory SQLite database cannot be used as a migration target"
                             .to_string(),
@@ -483,7 +469,7 @@ impl ConfigDocument {
     /// Allows empty `s3.bucket` when `[provider].storage` is `local` (matching `config.toml.sample`),
     /// while strictly validating types, endpoint URL syntax, addressing style, pool size, and
     /// credential pairing.
-    pub(crate) fn s3_config_optional(&self) -> Result<Option<S3SectionConfig>> {
+    fn s3_config_optional(&self) -> Result<Option<S3SectionConfig>> {
         s3_config_optional_from_doc(&self.doc)
     }
 
@@ -504,14 +490,23 @@ impl ConfigDocument {
         Ok(cfg)
     }
 
-    /// Extract a diagnostic summary from `config.toml` using open-world parsing.
-    pub fn summary(&self) -> Result<ServerConfigSummary> {
-        let database = self.database_config()?.summary();
+    /// Extract a diagnostic summary from `config.toml` together with the already-parsed
+    /// `[database]` and optional `[s3]` configs to avoid duplicate parsing in callers like `doctor`.
+    pub(crate) fn summary_with_configs(
+        &self,
+    ) -> Result<(
+        ServerConfigSummary,
+        DatabaseSectionConfig,
+        Option<S3SectionConfig>,
+    )> {
+        let db_cfg = self.database_config()?;
+        let database = db_cfg.summary();
         let storage_provider = self.storage_provider()?;
-        let s3 = match storage_provider {
-            StorageProviderKind::S3 => Some(self.s3_config()?.summary()),
-            StorageProviderKind::Local => self.s3_config_optional()?.map(|c| c.summary()),
+        let s3_cfg = match storage_provider {
+            StorageProviderKind::S3 => Some(self.s3_config()?),
+            StorageProviderKind::Local => self.s3_config_optional()?,
         };
+        let s3 = s3_cfg.as_ref().map(S3SectionConfig::summary);
         let debug = self
             .doc
             .get("debug")
@@ -554,17 +549,46 @@ impl ConfigDocument {
             })
             .unwrap_or_default();
 
-        Ok(ServerConfigSummary {
-            debug,
-            host,
-            port,
-            has_secret_key,
-            has_pepper,
-            enabled_extensions,
-            database,
-            storage_provider,
-            s3,
-        })
+        Ok((
+            ServerConfigSummary {
+                debug,
+                host,
+                port,
+                has_secret_key,
+                has_pepper,
+                enabled_extensions,
+                database,
+                storage_provider,
+                s3,
+            },
+            db_cfg,
+            s3_cfg,
+        ))
+    }
+
+    /// Extract a diagnostic summary from `config.toml` using open-world parsing.
+    pub fn summary(&self) -> Result<ServerConfigSummary> {
+        self.summary_with_configs().map(|(summary, _, _)| summary)
+    }
+
+    /// Extract normalized `[extensions.oidc_sso].issuer` if configured (trailing `/` stripped).
+    #[must_use]
+    pub fn oidc_sso_issuer(&self) -> Option<String> {
+        let issuer = self
+            .doc
+            .get("extensions")
+            .and_then(|v| v.as_table_like())
+            .and_then(|ext| ext.get("oidc_sso"))
+            .and_then(|v| v.as_table_like())
+            .and_then(|oidc| oidc.get("issuer"))
+            .and_then(|v| v.as_str())?
+            .trim()
+            .trim_end_matches('/');
+        if issuer.is_empty() {
+            None
+        } else {
+            Some(issuer.to_string())
+        }
     }
 
     /// Persist changes atomically and create a timestamped backup of the previous file.
@@ -924,7 +948,7 @@ impl ConfigDocument {
 
     /// Validate minimal structural invariants required by `cfms-ctl` (`[security]`, `[database]`, `[provider]`/`[s3]`).
     #[cfg(test)]
-    pub(crate) fn validate_structural_baseline(&self) -> Result<()> {
+    fn validate_structural_baseline(&self) -> Result<()> {
         validate_structural_baseline_doc(&self.doc, &self.path)
     }
 }
@@ -1119,29 +1143,6 @@ fn validate_structural_baseline_doc(doc: &DocumentMut, path: &Path) -> Result<()
         }
     }
     Ok(())
-}
-
-impl ConfigDocument {
-
-    /// Extract normalized `[extensions.oidc_sso].issuer` if configured (trailing `/` stripped).
-    #[must_use]
-    pub fn oidc_sso_issuer(&self) -> Option<String> {
-        let issuer = self
-            .doc
-            .get("extensions")
-            .and_then(|v| v.as_table_like())
-            .and_then(|ext| ext.get("oidc_sso"))
-            .and_then(|v| v.as_table_like())
-            .and_then(|oidc| oidc.get("issuer"))
-            .and_then(|v| v.as_str())?
-            .trim()
-            .trim_end_matches('/');
-        if issuer.is_empty() {
-            None
-        } else {
-            Some(issuer.to_string())
-        }
-    }
 }
 
 fn optional_table_string(

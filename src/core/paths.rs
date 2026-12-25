@@ -139,7 +139,7 @@ impl WorkspacePaths {
         let config_path = config_override.map_or_else(
             || server_root.join("config.toml"),
             |p| {
-                if p.is_absolute() {
+                if p.is_absolute() || p.is_file() {
                     p.to_path_buf()
                 } else {
                     server_root.join(p)
@@ -199,48 +199,31 @@ impl WorkspacePaths {
         }
     }
 
-    /// Ordered candidate locations checked when discovering named external schema/IR files.
-    #[must_use]
-    fn named_schema_candidates(&self, filename: &str) -> [PathBuf; 3] {
-        [
-            self.server_root.join(filename),
-            self.server_root
-                .join("include")
-                .join("schemas")
-                .join(filename),
-            self.project_root.join("schemas").join(filename),
-        ]
-    }
-
-    fn discover_named_schema_file(
+    /// Discover a pre-exported `schema.ir.json` file in the workspace or validate an explicit override.
+    pub fn discover_schema_ir_path(
         &self,
-        filename: &str,
-        label: &str,
         override_path: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
         if let Some(explicit) = override_path {
             let resolved = self.resolve_file_override(explicit);
             if !resolved.is_file() {
                 return Err(CfmsError::Config(format!(
-                    "{label} file not found: '{}'",
+                    "Schema IR file not found: '{}'",
                     resolved.display()
                 )));
             }
             return Ok(Some(resolved));
         }
 
-        Ok(self
-            .named_schema_candidates(filename)
-            .into_iter()
-            .find(|p| p.is_file()))
-    }
-
-    /// Discover a pre-exported `schema.ir.json` file in the workspace or validate an explicit override.
-    pub fn discover_schema_ir_path(
-        &self,
-        override_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>> {
-        self.discover_named_schema_file("schema.ir.json", "Schema IR", override_path)
+        let candidates = [
+            self.server_root.join("schema.ir.json"),
+            self.server_root
+                .join("include")
+                .join("schemas")
+                .join("schema.ir.json"),
+            self.project_root.join("schemas").join("schema.ir.json"),
+        ];
+        Ok(candidates.into_iter().find(|p| p.is_file()))
     }
 
     /// Discover Alembic configuration (`alembic.ini`) and `alembic/versions/` directory if present.

@@ -1,15 +1,15 @@
 //! Database-backed audit log retention policy (`maintenance.audit_retention`).
 
 use serde::Serialize;
-use serde_json::Value;
 use crate::core::error::{CfmsError, Result};
 use crate::db::backend::DbPool;
 use crate::db::options::list_options;
+use crate::db::query::parse_positive_u64_option;
 
-pub const AUDIT_RETENTION_NAMESPACE: &str = "maintenance.audit_retention";
-pub const DEFAULT_RETENTION_DAYS: u64 = 365;
-pub const DEFAULT_BATCH_SIZE: u64 = 500;
-pub const SECONDS_PER_DAY: f64 = 86_400.0;
+const AUDIT_RETENTION_NAMESPACE: &str = "maintenance.audit_retention";
+const DEFAULT_RETENTION_DAYS: u64 = 365;
+const DEFAULT_BATCH_SIZE: u64 = 500;
+pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
 const MAX_RETENTION_DAYS: u64 = 3_650_000;
 
 /// Retention policy resolved from `options` (`maintenance.audit_retention`) overlaid onto defaults.
@@ -37,7 +37,11 @@ impl AuditRetentionPolicy {
         for rec in records {
             match rec.option_key.as_str() {
                 "retention_days" => {
-                    let days = parse_positive_u64_option("retention_days", &rec.value)?;
+                    let days = parse_positive_u64_option(
+                        &rec.value,
+                        AUDIT_RETENTION_NAMESPACE,
+                        "retention_days",
+                    )?;
                     if days > MAX_RETENTION_DAYS {
                         return Err(CfmsError::Config(format!(
                             "Invalid {AUDIT_RETENTION_NAMESPACE}.retention_days: {days} exceeds maximum {MAX_RETENTION_DAYS}"
@@ -46,7 +50,11 @@ impl AuditRetentionPolicy {
                     policy.retention_days = days;
                 }
                 "batch_size" => {
-                    let batch = parse_positive_u64_option("batch_size", &rec.value)?;
+                    let batch = parse_positive_u64_option(
+                        &rec.value,
+                        AUDIT_RETENTION_NAMESPACE,
+                        "batch_size",
+                    )?;
                     if usize::try_from(batch).is_err() {
                         return Err(CfmsError::Config(format!(
                             "Invalid {AUDIT_RETENTION_NAMESPACE}.batch_size: value {batch} out of range"
@@ -66,27 +74,6 @@ impl AuditRetentionPolicy {
     pub fn cutoff_unix_seconds(&self, now_unix: f64) -> f64 {
         now_unix - (self.retention_days as f64) * SECONDS_PER_DAY
     }
-}
-
-fn parse_positive_u64_option(key: &str, value: &Value) -> Result<u64> {
-    let parsed = match value {
-        // With `arbitrary_precision`, integer literals parse cleanly via `as_u64()`,
-        // while floats like `"10.0"` or negative values return `None`.
-        Value::Number(num) => num.as_u64(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        CfmsError::Config(format!(
-            "Invalid {AUDIT_RETENTION_NAMESPACE}.{key}: expected positive integer, got {value}"
-        ))
-    })?;
-
-    if parsed == 0 || i64::try_from(parsed).is_err() {
-        return Err(CfmsError::Config(format!(
-            "Invalid {AUDIT_RETENTION_NAMESPACE}.{key}: must be a positive integer >= 1 (got {parsed})"
-        )));
-    }
-    Ok(parsed)
 }
 
 #[cfg(test)]

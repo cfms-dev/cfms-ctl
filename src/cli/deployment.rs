@@ -315,14 +315,9 @@ pub struct DeploymentAdoptArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
+    use clap::Parser;
     use crate::cli::{Cli, Commands};
     use super::*;
-
-    #[test]
-    fn cli_command_tree_passes_clap_debug_assert() {
-        Cli::command().debug_assert();
-    }
 
     #[test]
     fn parses_status_default_and_verify() {

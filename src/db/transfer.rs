@@ -251,19 +251,6 @@ pub async fn inspect_migration_readiness_with_ir(
     })
 }
 
-/// Migrate full CFMS database schema and contents from `source` to an empty `target`,
-/// returning per-table canonical SHA-256 verification digests.
-pub async fn migrate_database_contents<F>(
-    source: &DbPool,
-    target: &DbPool,
-    on_progress: F,
-) -> Result<DatabaseTransferSummary>
-where
-    F: FnMut(MigrationProgress<'_>),
-{
-    migrate_database_contents_with_ir(source, target, None, on_progress).await
-}
-
 /// Migrate full CFMS database schema and contents using an explicit or built-in [`SchemaIr`].
 pub async fn migrate_database_contents_with_ir<F>(
     source: &DbPool,
@@ -645,6 +632,14 @@ async fn copy_node_tables(
     let mut pending_ids: Vec<String> = Vec::with_capacity(batch_limit);
     let mut copied_nodes: u64 = 0;
 
+    let layout = NodeHierarchyLayout {
+        node_cols: &node_cols,
+        folder_cols: &folder_cols,
+        doc_cols: &doc_cols,
+        folder_deferred_indices: &folder_deferred_indices,
+        doc_deferred_indices: &doc_deferred_indices,
+    };
+
     let mut rows = stream_query(source, &cte_sql, &cte_cols).await?;
     while let Some(res) = rows.next().await {
         let mut full_row = res?;
@@ -662,18 +657,7 @@ async fn copy_node_tables(
             _ => pending_nodes.len() >= batch_limit,
         };
         if should_flush && !pending_nodes.is_empty() {
-            copied_nodes += flush_node_batch(
-                source,
-                tx,
-                &pending_nodes,
-                &pending_ids,
-                &node_cols,
-                &folder_cols,
-                &doc_cols,
-                &folder_deferred_indices,
-                &doc_deferred_indices,
-            )
-            .await?;
+            copied_nodes += flush_node_batch(source, tx, &pending_nodes, &pending_ids, &layout).await?;
             pending_nodes.clear();
             pending_ids.clear();
         }
@@ -696,18 +680,7 @@ async fn copy_node_tables(
     }
 
     if !pending_nodes.is_empty() {
-        copied_nodes += flush_node_batch(
-            source,
-            tx,
-            &pending_nodes,
-            &pending_ids,
-            &node_cols,
-            &folder_cols,
-            &doc_cols,
-            &folder_deferred_indices,
-            &doc_deferred_indices,
-        )
-        .await?;
+        copied_nodes += flush_node_batch(source, tx, &pending_nodes, &pending_ids, &layout).await?;
     }
 
     if copied_nodes != total_source_nodes {
@@ -719,18 +692,28 @@ async fn copy_node_tables(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct NodeHierarchyLayout<'a> {
+    node_cols: &'a [TransferColumn],
+    folder_cols: &'a [TransferColumn],
+    doc_cols: &'a [TransferColumn],
+    folder_deferred_indices: &'a [usize],
+    doc_deferred_indices: &'a [usize],
+}
+
 async fn flush_node_batch(
     source: &DbPool,
     tx: &mut TargetTx<'_>,
     node_rows: &[Vec<SqlValue>],
     node_ids: &[String],
-    node_cols: &[TransferColumn],
-    folder_cols: &[TransferColumn],
-    doc_cols: &[TransferColumn],
-    folder_deferred_indices: &[usize],
-    doc_deferred_indices: &[usize],
+    layout: &NodeHierarchyLayout<'_>,
 ) -> Result<u64> {
+    let NodeHierarchyLayout {
+        node_cols,
+        folder_cols,
+        doc_cols,
+        folder_deferred_indices,
+        doc_deferred_indices,
+    } = *layout;
     let mut folder_rows = fetch_rows_by_str_ids(source, "folders", folder_cols, node_ids).await?;
     for &idx in folder_deferred_indices {
         for row in &mut folder_rows {
@@ -1921,7 +1904,7 @@ mod tests {
             .unwrap();
 
         let mut progress_events = 0usize;
-        let summary = migrate_database_contents(&source, &target, |_| {
+        let summary = migrate_database_contents_with_ir(&source, &target, None, |_| {
             progress_events += 1;
         })
         .await
@@ -1955,7 +1938,7 @@ mod tests {
         assert_eq!(pref_dek.as_deref(), Some("dek-1"));
 
         // Non-empty target must be rejected cleanly before mutating anything
-        let err = migrate_database_contents(&source, &target, |_| {})
+        let err = migrate_database_contents_with_ir(&source, &target, None, |_| {})
             .await
             .expect_err("non-empty target should fail");
         assert!(err.to_string().contains("not empty"));
@@ -1966,7 +1949,7 @@ mod tests {
             .await
             .unwrap();
         let third_target = open_sqlite_file(&dir.path().join("target2.db")).await;
-        let err2 = migrate_database_contents(&source, &third_target, |_| {})
+        let err2 = migrate_database_contents_with_ir(&source, &third_target, None, |_| {})
             .await
             .expect_err("unknown extra table must fail");
         assert!(err2.to_string().contains("mystery_custom_table"));

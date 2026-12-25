@@ -217,18 +217,20 @@ async fn execute_export_locked(
 
     let pb = backup_progress_bar(ctx.ui.format(), plan.table_order.len() as u64 + 1);
     let write_res = stream_archive_payload(
-        &pool,
-        &storage,
-        &plan,
-        &options.selection,
-        &active_rule_set_ids,
-        &configuration,
-        &created_at,
-        &server_version,
-        &component_names,
-        &master_key,
+        ExportStreamParams {
+            pool: &pool,
+            storage: &storage,
+            plan: &plan,
+            selection: &options.selection,
+            active_rule_set_ids: &active_rule_set_ids,
+            configuration: &configuration,
+            created_at: &created_at,
+            server_version: &server_version,
+            component_names: &component_names,
+            master_key: &master_key,
+            pb: &pb,
+        },
         temp_archive,
-        &pb,
     )
     .await;
     pb.finish_and_clear();
@@ -256,17 +258,17 @@ async fn execute_export_locked(
     }
 
     let file_size = std::fs::metadata(&options.output_path)?.len();
-    Ok(build_export_report(
+    Ok(build_export_report(ExportReportInput {
         options,
-        &plan,
-        &created_at,
-        &server_version,
-        storage.kind(),
-        storage.target_description(),
+        plan: &plan,
+        created_at: &created_at,
+        server_version: &server_version,
+        storage_provider: storage.kind(),
+        storage_target: storage.target_description(),
         file_size,
         stats,
         encoded_key,
-    ))
+    }))
 }
 
 struct ExportFinishStats {
@@ -283,21 +285,37 @@ type ExportRecordWriter = StreamRecordWriter<
     zstd::stream::write::Encoder<'static, ChunkedEncryptWriter<BufWriter<tempfile::NamedTempFile>>>,
 >;
 
-#[allow(clippy::too_many_arguments)]
+struct ExportStreamParams<'a> {
+    pool: &'a DbPool,
+    storage: &'a Arc<dyn StorageBackend>,
+    plan: &'a SourceExportPlan,
+    selection: &'a ComponentSelection,
+    active_rule_set_ids: &'a HashSet<String>,
+    configuration: &'a ConfigurationPayload,
+    created_at: &'a str,
+    server_version: &'a str,
+    component_names: &'a [String],
+    master_key: &'a Zeroizing<[u8; 32]>,
+    pb: &'a ProgressBar,
+}
+
 async fn stream_archive_payload(
-    pool: &DbPool,
-    storage: &Arc<dyn StorageBackend>,
-    plan: &SourceExportPlan,
-    selection: &ComponentSelection,
-    active_rule_set_ids: &HashSet<String>,
-    configuration: &ConfigurationPayload,
-    created_at: &str,
-    server_version: &str,
-    component_names: &[String],
-    master_key: &Zeroizing<[u8; 32]>,
+    params: ExportStreamParams<'_>,
     temp_archive: tempfile::NamedTempFile,
-    pb: &ProgressBar,
 ) -> Result<(tempfile::NamedTempFile, ExportFinishStats)> {
+    let ExportStreamParams {
+        pool,
+        storage,
+        plan,
+        selection,
+        active_rule_set_ids,
+        configuration,
+        created_at,
+        server_version,
+        component_names,
+        master_key,
+        pb,
+    } = params;
     let envelope = EnvelopeHeaderSpec::new(
         created_at.to_string(),
         server_version.to_string(),
@@ -315,18 +333,18 @@ async fn stream_archive_payload(
         .map_err(|e| CfmsError::Backup(format!("Failed to initialize Zstd encoder: {e}")))?;
     let mut record_writer: ExportRecordWriter = StreamRecordWriter::new(zstd_writer);
 
-    let manifest = ManifestHeader::new(
-        created_at.to_string(),
-        server_version.to_string(),
-        plan.schema_revision.clone(),
-        component_names.to_vec(),
-        storage.kind().to_string(),
-        plan.extension_tables.clone(),
-        plan.table_order.clone(),
-        plan.table_specs.clone(),
-        plan.export_ir.clone(),
-        configuration.clone(),
-    );
+    let manifest = ManifestHeader::from_spec(super::stream::ManifestHeaderSpec {
+        created_at: created_at.to_string(),
+        server_version: server_version.to_string(),
+        schema_revision: plan.schema_revision.clone(),
+        components: component_names.to_vec(),
+        storage_provider: storage.kind().to_string(),
+        extension_tables: plan.extension_tables.clone(),
+        table_order: plan.table_order.clone(),
+        tables: plan.table_specs.clone(),
+        schema_ir: plan.export_ir.clone(),
+        configuration: configuration.clone(),
+    });
     record_writer.write_manifest_header(&manifest)?;
 
     let mut state = ExportStreamState::default();
@@ -436,11 +454,58 @@ async fn stream_node_hierarchy<W: Write>(
 
     let expected_node_count = count_table_rows(pool, "nodes").await?;
     let mut node_rows_exported = 0u64;
-    let mut nodes_hasher = Sha256::new();
-    let mut folders_hasher = Sha256::new();
-    let mut docs_hasher = Sha256::new();
-    let mut folders_count = 0u64;
-    let mut docs_count = 0u64;
+    struct HierarchyBatchTracker<'a> {
+        folder_cols: &'a [TransferColumn],
+        doc_cols: &'a [TransferColumn],
+        nodes_hasher: Sha256,
+        folders_hasher: Sha256,
+        docs_hasher: Sha256,
+        folders_count: u64,
+        docs_count: u64,
+    }
+
+    let mut tracker = HierarchyBatchTracker {
+        folder_cols: &folder_cols,
+        doc_cols: &doc_cols,
+        nodes_hasher: Sha256::new(),
+        folders_hasher: Sha256::new(),
+        docs_hasher: Sha256::new(),
+        folders_count: 0,
+        docs_count: 0,
+    };
+
+    async fn flush_hierarchy_batch<W: Write>(
+        pool: &DbPool,
+        node_rows: Vec<Vec<SqlValue>>,
+        node_ids: &[String],
+        writer: &mut StreamRecordWriter<W>,
+        tracker: &mut HierarchyBatchTracker<'_>,
+    ) -> Result<()> {
+        for row in &node_rows {
+            hash_canonical_row(&mut tracker.nodes_hasher, row)?;
+        }
+        writer.write_table_row_batch("nodes", backup_rows_from_sql(node_rows)?)?;
+
+        let folder_rows = fetch_rows_by_str_ids(pool, "folders", tracker.folder_cols, node_ids).await?;
+        if !folder_rows.is_empty() {
+            for row in &folder_rows {
+                hash_canonical_row(&mut tracker.folders_hasher, row)?;
+            }
+            tracker.folders_count += folder_rows.len() as u64;
+            writer.write_table_row_batch("folders", backup_rows_from_sql(folder_rows)?)?;
+        }
+
+        let doc_rows = fetch_rows_by_str_ids(pool, "documents", tracker.doc_cols, node_ids).await?;
+        if !doc_rows.is_empty() {
+            for row in &doc_rows {
+                hash_canonical_row(&mut tracker.docs_hasher, row)?;
+            }
+            tracker.docs_count += doc_rows.len() as u64;
+            writer.write_table_row_batch("documents", backup_rows_from_sql(doc_rows)?)?;
+        }
+
+        Ok(())
+    }
 
     let (cte_cols, cte_sql) = build_node_hierarchy_cte_sql(pool.kind(), &node_cols);
     let mut stream = stream_query(pool, &cte_sql, &cte_cols).await?;
@@ -468,14 +533,8 @@ async fn stream_node_hierarchy<W: Write>(
                 pool,
                 std::mem::take(&mut batch_nodes),
                 &batch_ids,
-                &folder_cols,
-                &doc_cols,
                 writer,
-                &mut nodes_hasher,
-                &mut folders_hasher,
-                &mut docs_hasher,
-                &mut folders_count,
-                &mut docs_count,
+                &mut tracker,
             )
             .await?;
             node_rows_exported += batch_len;
@@ -502,14 +561,8 @@ async fn stream_node_hierarchy<W: Write>(
             pool,
             std::mem::take(&mut batch_nodes),
             &batch_ids,
-            &folder_cols,
-            &doc_cols,
             writer,
-            &mut nodes_hasher,
-            &mut folders_hasher,
-            &mut docs_hasher,
-            &mut folders_count,
-            &mut docs_count,
+            &mut tracker,
         )
         .await?;
         node_rows_exported += batch_len;
@@ -522,9 +575,9 @@ async fn stream_node_hierarchy<W: Write>(
     }
 
     let summaries = [
-        ("nodes", node_rows_exported, hex::encode(nodes_hasher.finalize())),
-        ("folders", folders_count, hex::encode(folders_hasher.finalize())),
-        ("documents", docs_count, hex::encode(docs_hasher.finalize())),
+        ("nodes", node_rows_exported, hex::encode(tracker.nodes_hasher.finalize())),
+        ("folders", tracker.folders_count, hex::encode(tracker.folders_hasher.finalize())),
+        ("documents", tracker.docs_count, hex::encode(tracker.docs_hasher.finalize())),
     ];
     for (name, count, sha) in summaries {
         writer.write_table_end(&super::stream::TableEndPayload {
@@ -540,46 +593,6 @@ async fn stream_node_hierarchy<W: Write>(
             },
         );
         state.total_rows += count;
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn flush_hierarchy_batch<W: Write>(
-    pool: &DbPool,
-    node_rows: Vec<Vec<SqlValue>>,
-    node_ids: &[String],
-    folder_cols: &[TransferColumn],
-    doc_cols: &[TransferColumn],
-    writer: &mut StreamRecordWriter<W>,
-    nodes_hasher: &mut Sha256,
-    folders_hasher: &mut Sha256,
-    docs_hasher: &mut Sha256,
-    folders_count: &mut u64,
-    docs_count: &mut u64,
-) -> Result<()> {
-    for row in &node_rows {
-        hash_canonical_row(nodes_hasher, row)?;
-    }
-    writer.write_table_row_batch("nodes", backup_rows_from_sql(node_rows)?)?;
-
-    let folder_rows = fetch_rows_by_str_ids(pool, "folders", folder_cols, node_ids).await?;
-    if !folder_rows.is_empty() {
-        for row in &folder_rows {
-            hash_canonical_row(folders_hasher, row)?;
-        }
-        *folders_count += folder_rows.len() as u64;
-        writer.write_table_row_batch("folders", backup_rows_from_sql(folder_rows)?)?;
-    }
-
-    let doc_rows = fetch_rows_by_str_ids(pool, "documents", doc_cols, node_ids).await?;
-    if !doc_rows.is_empty() {
-        for row in &doc_rows {
-            hash_canonical_row(docs_hasher, row)?;
-        }
-        *docs_count += doc_rows.len() as u64;
-        writer.write_table_row_batch("documents", backup_rows_from_sql(doc_rows)?)?;
     }
 
     Ok(())
@@ -674,12 +687,20 @@ enum UniqueBlobMsg {
     End,
 }
 
-fn spawn_storage_prefetch_slot(
-    storage: Arc<dyn StorageBackend>,
-    path: String,
-) -> mpsc::Receiver<Result<UniqueBlobMsg>> {
+struct PrefetchSlot {
+    rx: mpsc::Receiver<Result<UniqueBlobMsg>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PrefetchSlot {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn spawn_storage_prefetch_slot(storage: Arc<dyn StorageBackend>, path: String) -> PrefetchSlot {
     let (tx, rx) = mpsc::channel::<Result<UniqueBlobMsg>>(4);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         match storage.open_read_optional(&path).await {
             Ok(None) => {
                 let _ = tx.send(Ok(UniqueBlobMsg::Missing)).await;
@@ -714,7 +735,7 @@ fn spawn_storage_prefetch_slot(
             }
         }
     });
-    rx
+    PrefetchSlot { rx, handle }
 }
 
 fn handle_missing_file_meta(
@@ -892,8 +913,7 @@ async fn stream_storage_files(
 
     let concurrency = storage.recommended_concurrency().max(1);
     let mut next_to_spawn = 0usize;
-    let mut window: VecDeque<mpsc::Receiver<Result<UniqueBlobMsg>>> =
-        VecDeque::with_capacity(concurrency);
+    let mut window: VecDeque<PrefetchSlot> = VecDeque::with_capacity(concurrency);
 
     while next_to_spawn < unique_paths.len() && window.len() < concurrency {
         window.push_back(spawn_storage_prefetch_slot(
@@ -904,7 +924,8 @@ async fn stream_storage_files(
     }
 
     let mut producer_err: Option<CfmsError> = None;
-    while let Some(mut slot_rx) = window.pop_front() {
+    let mut consumer_closed = false;
+    while let Some(mut slot) = window.pop_front() {
         while next_to_spawn < unique_paths.len() && window.len() < concurrency {
             window.push_back(spawn_storage_prefetch_slot(
                 Arc::clone(storage),
@@ -913,10 +934,11 @@ async fn stream_storage_files(
             next_to_spawn += 1;
         }
 
-        while let Some(item_res) = slot_rx.recv().await {
+        while let Some(item_res) = slot.rx.recv().await {
             match item_res {
                 Ok(msg) => {
                     if event_tx.send(msg).await.is_err() {
+                        consumer_closed = true;
                         break;
                     }
                 }
@@ -926,12 +948,12 @@ async fn stream_storage_files(
                 }
             }
         }
-        if producer_err.is_some() {
+        if producer_err.is_some() || consumer_closed {
             break;
         }
     }
 
-    // Cancel all remaining prefetch slots and close consumer channel.
+    // Abort and drop all remaining prefetch slots and close consumer channel immediately.
     drop(window);
     drop(event_tx);
 
@@ -1202,18 +1224,30 @@ fn col_index(cols: &[TransferColumn], name: &str, table: &str) -> Result<usize> 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_export_report(
-    options: &ResolvedExportOptions,
-    plan: &SourceExportPlan,
-    created_at: &str,
-    server_version: &str,
-    storage_provider: &str,
+struct ExportReportInput<'a> {
+    options: &'a ResolvedExportOptions,
+    plan: &'a SourceExportPlan,
+    created_at: &'a str,
+    server_version: &'a str,
+    storage_provider: &'a str,
     storage_target: String,
     file_size: u64,
     stats: ExportFinishStats,
     encoded_key: Zeroizing<String>,
-) -> BackupExportReport {
+}
+
+fn build_export_report(input: ExportReportInput<'_>) -> BackupExportReport {
+    let ExportReportInput {
+        options,
+        plan,
+        created_at,
+        server_version,
+        storage_provider,
+        storage_target,
+        file_size,
+        stats,
+        encoded_key,
+    } = input;
     let auto_added_components: Vec<String> = options
         .selection
         .auto_added

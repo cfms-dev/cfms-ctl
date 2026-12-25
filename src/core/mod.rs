@@ -1,6 +1,7 @@
 //! Core infrastructure for `cfms-ctl`: error contracts, path discovery,
 //! lossless configuration management, runtime locks, and atomic file operations.
 
+pub(crate) mod archive;
 pub mod atomic;
 pub mod config;
 pub mod error;
@@ -13,8 +14,7 @@ pub use atomic::{
     is_symlink_or_reparse_point, is_windows_reserved_name, retry_fs_op,
 };
 pub use config::{
-    ConfigDocument, ConfigMergeConflict, DatabaseSectionSummary, ServerConfigSummary,
-    StorageProviderKind,
+    ConfigDocument, ConfigMergeConflict, ServerConfigSummary, StorageProviderKind,
 };
 pub use error::{CfmsError, Result};
 pub use lock::{RuntimeLock, ServerLockGuard};

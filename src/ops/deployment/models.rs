@@ -50,17 +50,13 @@ pub const PRESERVED_WORKSPACE_PREFIXES: &[&str] = &[
     ".venv/",
 ];
 
-/// Lightweight summary of `release-manifest.json` reused across maintenance domains (e.g. `backup export`).
+/// Lightweight summary of `release-manifest.json` reported in `deployment status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseManifestSummary {
     #[serde(default)]
     pub release_id: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
-    #[serde(default)]
-    pub schema_revision: Option<String>,
-    #[serde(default)]
-    pub created_at: Option<String>,
 }
 
 /// Full release manifest stored in `release-manifest.json` (`format_version == 1`).
@@ -106,14 +102,12 @@ impl Default for DeploymentSettings {
 #[serde(rename_all = "kebab-case")]
 pub enum TransactionOperation {
     Upgrade,
-    Install,
 }
 
 impl std::fmt::Display for TransactionOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Upgrade => "upgrade",
-            Self::Install => "install",
         })
     }
 }
@@ -171,6 +165,8 @@ pub struct DeploymentTransaction {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_db_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_extras: Option<Vec<String>>,
     #[serde(default)]
     pub step_history: Vec<String>,
 }

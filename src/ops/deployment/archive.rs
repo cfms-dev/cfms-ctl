@@ -12,9 +12,10 @@ use tempfile::TempDir;
 use zip::CompressionMethod;
 use zip::read::ZipArchive;
 
+use crate::core::archive::{BoundedRead, validate_archive_member_path};
 use crate::core::{
-    CfmsError, Result, ensure_safe_directory_chain, is_symlink_or_reparse_point,
-    is_windows_reserved_name,
+    CfmsError, Result, atomic_rename_with_retry, ensure_safe_directory_chain,
+    is_symlink_or_reparse_point,
 };
 
 use super::manifest::{
@@ -36,7 +37,7 @@ pub struct StagedRelease {
 }
 
 /// Parse a `SHA256SUMS.txt` or `<archive>.sha256` file and locate the expected digest for `target_filename`.
-pub fn parse_checksum_file_for_asset(
+pub(crate) fn parse_checksum_file_for_asset(
     checksums_path: &Path,
     target_filename: &str,
 ) -> Result<Option<String>> {
@@ -140,14 +141,15 @@ fn record_unique_digest(
     Ok(())
 }
 
-/// Verify package size + SHA-256 digest against optional `--sha256`, `--checksums`, or sibling checksum files.
 /// Verify an archive's SHA-256 digest against explicit `--sha256` or checksum files, allowing
-/// callers (such as online GitHub updates) to supply a custom provenance label.
-pub fn verify_package_checksum_with_source(
+/// callers (such as online GitHub updates) to supply a custom provenance label and optional
+/// precomputed `(sha256, bytes)` from a streaming download to avoid re-hashing the file on disk.
+pub(crate) fn verify_package_checksum_with_source(
     package_path: &Path,
     explicit_sha256: Option<&str>,
     explicit_sha256_source: Option<&str>,
     explicit_checksums: Option<&Path>,
+    precomputed: Option<(&str, u64)>,
 ) -> Result<ChecksumVerificationInfo> {
     let meta = fs::symlink_metadata(package_path)?;
     if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
@@ -164,7 +166,10 @@ pub fn verify_package_checksum_with_source(
         )));
     }
 
-    let (actual_sha256, package_bytes) = hash_file_sha256(package_path)?;
+    let (actual_sha256, package_bytes) = match precomputed {
+        Some((sha, bytes)) if bytes == meta.len() => (sha.to_string(), bytes),
+        _ => hash_file_sha256(package_path)?,
+    };
     let asset_name = package_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -264,10 +269,8 @@ pub fn verify_package_checksum_with_source(
     })
 }
 
-/// Extract and cryptographically verify a `.zip`, `.tar.gz`, or `.tgz` release bundle into an isolated
-/// staging directory (inside `staging_parent` if supplied, or a temporary directory if `None`).
 #[cfg(test)]
-pub fn stage_release_archive(
+fn stage_release_archive(
     package_path: &Path,
     explicit_sha256: Option<&str>,
     explicit_checksums: Option<&Path>,
@@ -279,22 +282,27 @@ pub fn stage_release_archive(
         None,
         explicit_checksums,
         staging_parent,
+        None,
     )
 }
 
-/// Variant of [`stage_release_archive`] allowing callers to supply a custom checksum source label.
-pub fn stage_release_archive_with_source(
+/// Extract and cryptographically verify a `.zip`, `.tar.gz`, or `.tgz` release bundle into an
+/// isolated staging directory, allowing callers to supply a custom checksum source label and
+/// optional precomputed `(sha256, size)` digest from a streaming download.
+pub(crate) fn stage_release_archive_with_source(
     package_path: &Path,
     explicit_sha256: Option<&str>,
     explicit_sha256_source: Option<&str>,
     explicit_checksums: Option<&Path>,
     staging_parent: Option<&Path>,
+    precomputed: Option<(&str, u64)>,
 ) -> Result<StagedRelease> {
     let checksum = verify_package_checksum_with_source(
         package_path,
         explicit_sha256,
         explicit_sha256_source,
         explicit_checksums,
+        precomputed,
     )?;
 
     let (temp_guard, extracted_dir) = if let Some(parent) = staging_parent {
@@ -365,44 +373,7 @@ struct ExtractedRawState {
 }
 
 fn validate_raw_archive_path(raw: &str, is_dir: bool, package_path: &Path) -> Result<String> {
-    let replaced_err = || {
-        CfmsError::ArchiveIntegrity(format!(
-            "Release archive '{}' contains unsafe member path '{raw}'",
-            package_path.display()
-        ))
-    };
-    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
-        return Err(replaced_err());
-    }
-    if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
-        return Err(replaced_err());
-    }
-    let trimmed = if is_dir {
-        raw.trim_end_matches('/')
-    } else {
-        if raw.ends_with('/') {
-            return Err(replaced_err());
-        }
-        raw
-    };
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-
-    let mut clean = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || seg.ends_with(' ')
-            || seg.ends_with('.')
-            || is_windows_reserved_name(seg)
-        {
-            return Err(replaced_err());
-        }
-        clean.push(seg);
-    }
-    Ok(clean.join("/"))
+    validate_archive_member_path(raw, is_dir, package_path)
 }
 
 fn record_path_uniqueness(
@@ -583,7 +554,6 @@ fn extract_zip_raw_entries(package_path: &Path, dest: &Path) -> Result<Extracted
             let target = dest.join(rel_path);
             let mut out = OpenOptions::new().write(true).create_new(true).open(&target)?;
             copy_bounded_stream(&mut entry, &mut out, &mut remaining_budget, package_path, &norm)?;
-            out.sync_all()?;
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
@@ -599,49 +569,10 @@ fn extract_zip_raw_entries(package_path: &Path, dest: &Path) -> Result<Extracted
 
 const MAX_TAR_STREAM_BYTES: u64 = MAX_UNCOMPRESSED_BYTES + 32 * 1024 * 1024;
 
-struct BoundedTarStream<R> {
-    inner: R,
-    remaining: u64,
-    limit: u64,
-}
-
-impl<R> BoundedTarStream<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self {
-            inner,
-            remaining: limit,
-            limit,
-        }
-    }
-}
-
-impl<R: Read> Read for BoundedTarStream<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let mut probe = [0u8; 1];
-            let n = self.inner.read(&mut probe)?;
-            if n > 0 {
-                return Err(std::io::Error::other(format!(
-                    "Release tar.gz stream exceeded {}-byte decompressed safety limit",
-                    self.limit
-                )));
-            }
-            return Ok(0);
-        }
-        let max_read = (buf.len() as u64).min(self.remaining) as usize;
-        let n = self.inner.read(&mut buf[..max_read])?;
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-}
-
 fn extract_targz_raw_entries(package_path: &Path, dest: &Path) -> Result<ExtractedRawState> {
     let file = File::open(package_path)?;
     let gz = MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, file));
-    let bounded_gz = BoundedTarStream::new(gz, MAX_TAR_STREAM_BYTES);
+    let bounded_gz = BoundedRead::new(gz, MAX_TAR_STREAM_BYTES);
     let mut archive = TarArchive::new(bounded_gz);
     archive.set_ignore_zeros(false);
 
@@ -728,7 +659,6 @@ fn extract_targz_raw_entries(package_path: &Path, dest: &Path) -> Result<Extract
                 let target = dest.join(rel_path);
                 let mut out = OpenOptions::new().write(true).create_new(true).open(&target)?;
                 copy_bounded_stream(&mut entry, &mut out, &mut remaining_budget, package_path, &norm)?;
-                out.sync_all()?;
                 #[cfg(unix)]
                 if let Ok(mode) = entry.header().mode() {
                     use std::os::unix::fs::PermissionsExt;
@@ -787,11 +717,11 @@ fn normalize_top_level_prefix(dest: &Path, raw: &ExtractedRawState) -> Result<()
 
     // Move children of `top_dir` cleanly up to `dest` via a unique temp dir to handle name collisions (e.g. `src/src`).
     let temp_top = dest.join(format!(".unwrap-{}", uuid::Uuid::new_v4().simple()));
-    fs::rename(&top_dir, &temp_top)?;
+    atomic_rename_with_retry(&top_dir, &temp_top)?;
     for entry in fs::read_dir(&temp_top)? {
         let entry = entry?;
         let target = dest.join(entry.file_name());
-        fs::rename(entry.path(), target)?;
+        atomic_rename_with_retry(&entry.path(), &target)?;
     }
     fs::remove_dir_all(&temp_top)?;
     Ok(())

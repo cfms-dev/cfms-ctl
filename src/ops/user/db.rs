@@ -7,6 +7,10 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{MySql, Postgres, Row, Sqlite, Transaction};
 use uuid::Uuid;
 use crate::core::error::{CfmsError, Result};
+use crate::core::time::now_unix_seconds;
+use crate::db::query::{
+    decode_mysql_uuid, decode_postgres_uuid, decode_sqlite_uuid, placeholders_from,
+};
 use crate::db::schema::{LATEST_SCHEMA_REVISION, ROOT_SCHEMA_REVISION, SchemaInspector};
 use crate::db::{DatabaseKind, DbPool};
 use crate::ops::user::auth_policy::{AuthPurpose, AuthStep, PolicyMutation, PolicyRow};
@@ -135,25 +139,19 @@ trait CfmsRowExt: Row {
 
 impl CfmsRowExt for SqliteRow {
     fn get_uuid(&self, col: &str) -> Result<Uuid> {
-        let raw: String = self.try_get(col)?;
-        Uuid::parse_str(raw.trim()).map_err(|e| {
-            CfmsError::Database(format!("Invalid SQLite UUID '{raw}' in '{col}': {e}"))
-        })
+        decode_sqlite_uuid(self, col, col)
     }
 }
 
 impl CfmsRowExt for MySqlRow {
     fn get_uuid(&self, col: &str) -> Result<Uuid> {
-        let raw: String = self.try_get(col)?;
-        Uuid::parse_str(raw.trim()).map_err(|e| {
-            CfmsError::Database(format!("Invalid MySQL UUID '{raw}' in '{col}': {e}"))
-        })
+        decode_mysql_uuid(self, col, col)
     }
 }
 
 impl CfmsRowExt for PgRow {
     fn get_uuid(&self, col: &str) -> Result<Uuid> {
-        self.try_get::<Uuid, _>(col).map_err(CfmsError::from)
+        decode_postgres_uuid(self, col, col)
     }
 }
 
@@ -304,20 +302,6 @@ macro_rules! exec_fetch_chunked_uuids {
     }};
 }
 
-fn placeholders_from(kind: DatabaseKind, start_idx: usize, count: usize) -> String {
-    (0..count)
-        .map(|i| match kind {
-            DatabaseKind::Postgresql => format!("${}", start_idx + i),
-            DatabaseKind::Sqlite | DatabaseKind::Mysql => "?".to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-pub fn now_unix_seconds() -> f64 {
-    crate::core::time::now_unix_seconds()
-}
-
 /// Verify required auth/user tables, columns, and `alembic_version` parity before user ops.
 pub async fn preflight_user_schema(pool: &DbPool) -> Result<SchemaPreflight> {
     let report = SchemaInspector::inspect(pool).await?;
@@ -381,11 +365,11 @@ pub async fn fetch_user_by_username(
     Ok(rows.pop())
 }
 
-/// Fetch all user `(id, username)` pairs ordered by `id` (lightweight scan for `rotate-secrets`).
-pub async fn fetch_all_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<(Uuid, String)>> {
+/// Fetch all user IDs ordered by `id` (lightweight scan for `rotate-secrets`).
+pub async fn fetch_all_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<Uuid>> {
     let suffix = exec.for_update_suffix();
-    let sql = format!("SELECT id, username FROM users ORDER BY id{suffix}");
-    Ok(exec_fetch_all!(exec, sql, |q| q, decode_user_id_name_row))
+    let sql = format!("SELECT id FROM users ORDER BY id{suffix}");
+    Ok(exec_fetch_all!(exec, sql, |q| q, decode_only_id))
 }
 
 /// Count all users in `users` (for read-only `--dry-run`).
@@ -412,7 +396,13 @@ pub async fn count_all_users(pool: &DbPool) -> Result<u64> {
 
 /// Collect sorted distinct `user_id`s that hold either a `user_totp_credentials` row OR any
 /// `"totp"` step inside `user_auth_policies` (catching orphaned policy references too).
-pub async fn fetch_totp_candidate_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<Uuid>> {
+///
+/// When `exec` does not require per-row `FOR UPDATE` locking (read-only pool or SQLite tx),
+/// also returns the already-decoded policies map for candidate users so callers avoid scanning
+/// and re-parsing `user_auth_policies` a second time.
+pub async fn fetch_totp_candidates(
+    exec: &mut DbExec<'_>,
+) -> Result<(Vec<Uuid>, Option<BTreeMap<Uuid, BTreeMap<AuthPurpose, PolicyRow>>>)> {
     let cred_ids: Vec<Uuid> = exec_fetch_all!(
         exec,
         "SELECT user_id FROM user_totp_credentials ORDER BY user_id".to_string(),
@@ -428,7 +418,7 @@ pub async fn fetch_totp_candidate_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<
         |q| q,
         decode_policy_row
     );
-    for row in all_policies {
+    for row in &all_policies {
         if row
             .policy
             .chains
@@ -439,7 +429,17 @@ pub async fn fetch_totp_candidate_user_ids(exec: &mut DbExec<'_>) -> Result<Vec<
         }
     }
 
-    Ok(target_set.into_iter().collect())
+    let preloaded_policies = if exec.for_update_suffix().is_empty() {
+        let filtered: Vec<UserPolicyRow> = all_policies
+            .into_iter()
+            .filter(|row| target_set.contains(&row.user_id))
+            .collect();
+        Some(group_policies_by_user(filtered))
+    } else {
+        None
+    };
+
+    Ok((target_set.into_iter().collect(), preloaded_policies))
 }
 
 /// Lock/load `users` rows by ID chunks in `ORDER BY id` order.
@@ -519,13 +519,8 @@ fn decode_only_user_id<R: CfmsRowExt>(r: &R) -> Result<Uuid> {
     r.get_uuid("user_id")
 }
 
-fn decode_user_id_name_row<'r, R>(r: &'r R) -> Result<(Uuid, String)>
-where
-    R: CfmsRowExt,
-    &'r str: sqlx::ColumnIndex<R>,
-    String: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
-{
-    Ok((r.get_uuid("id")?, r.try_get("username")?))
+fn decode_only_id<R: CfmsRowExt>(r: &R) -> Result<Uuid> {
+    r.get_uuid("id")
 }
 
 fn decode_user_row<'r, R>(r: &'r R) -> Result<UserRow>

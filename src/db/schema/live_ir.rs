@@ -236,25 +236,31 @@ async fn introspect_sqlite(pool: &sqlx::SqlitePool) -> Result<BTreeMap<String, T
             if origin == "pk" {
                 continue;
             }
-            let esc_idx = idx_name.replace('"', "\"\"");
-            let xinfo = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA index_xinfo(\"{esc_idx}\")")))
+            let mut expr_cols: Vec<(i64, Option<String>)> = Vec::new();
+            let needs_xinfo = origin == "u" || !idx_sql_map.contains_key(&idx_name);
+            if needs_xinfo {
+                let esc_idx = idx_name.replace('"', "\"\"");
+                let xinfo = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "PRAGMA index_xinfo(\"{esc_idx}\")"
+                )))
                 .fetch_all(pool)
                 .await?;
 
-            let mut expr_cols: Vec<(i64, Option<String>)> = xinfo
-                .into_iter()
-                .filter_map(|xr| {
-                    let seqno: i64 = xr.get("seqno");
-                    let key: i64 = xr.get("key");
-                    let col_name: Option<String> = xr.get("name");
-                    if key == 1 {
-                        Some((seqno, col_name))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            expr_cols.sort_by_key(|(s, _)| *s);
+                expr_cols = xinfo
+                    .into_iter()
+                    .filter_map(|xr| {
+                        let seqno: i64 = xr.get("seqno");
+                        let key: i64 = xr.get("key");
+                        let col_name: Option<String> = xr.get("name");
+                        if key == 1 {
+                            Some((seqno, col_name))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                expr_cols.sort_by_key(|(s, _)| *s);
+            }
 
             if origin == "u" {
                 let cols: Vec<String> = expr_cols.into_iter().filter_map(|(_, c)| c).collect();
@@ -978,7 +984,7 @@ fn map_pg_type(
     }
 }
 
-pub fn parse_sql_type_name(raw_ty: &str, kind: DatabaseKind) -> CanonicalType {
+fn parse_sql_type_name(raw_ty: &str, kind: DatabaseKind) -> CanonicalType {
     let trimmed = raw_ty.trim();
     let upper = trimmed.to_ascii_uppercase();
 
@@ -1078,7 +1084,7 @@ fn parse_reflected_default(
     } else {
         text
     };
-    let unwrapped = extract_paren_inner(stripped_pg).unwrap_or_else(|| stripped_pg.to_string());
+    let unwrapped = strip_outer_parens(stripped_pg).to_string();
     let lower = unwrapped.to_ascii_lowercase();
 
     if matches!(col_type, CanonicalType::Boolean) {
@@ -1179,6 +1185,35 @@ fn split_ident_and_rest(input: &str) -> Option<(String, String)> {
         return None;
     }
     Some((s[..end].to_string(), s[end..].trim().to_string()))
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.starts_with('(') && cur.ends_with(')') {
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut encloses_all = false;
+        for (offset, ch) in cur.char_indices() {
+            match ch {
+                '\'' => in_single = !in_single,
+                '(' if !in_single => depth += 1,
+                ')' if !in_single => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        encloses_all = offset == cur.len() - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if encloses_all {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 fn extract_paren_inner(s: &str) -> Option<String> {
@@ -1336,5 +1371,31 @@ mod tests {
         assert_eq!(items[1].trim(), "label TEXT DEFAULT '' NOT NULL");
         assert_eq!(items[2].trim(), "note TEXT DEFAULT 'a''b'");
         assert_eq!(items[3].trim(), "active INTEGER DEFAULT 1");
+    }
+
+    #[test]
+    fn parse_reflected_default_preserves_now_and_current_timestamp_functions() {
+        assert_eq!(
+            parse_reflected_default(Some("now()"), &CanonicalType::Double),
+            Some(ServerDefaultIr::CurrentTimestamp)
+        );
+        assert_eq!(
+            parse_reflected_default(Some("(now())"), &CanonicalType::Double),
+            Some(ServerDefaultIr::CurrentTimestamp)
+        );
+        assert_eq!(
+            parse_reflected_default(Some("CURRENT_TIMESTAMP()"), &CanonicalType::Double),
+            Some(ServerDefaultIr::CurrentTimestamp)
+        );
+        assert_eq!(
+            parse_reflected_default(Some("((CURRENT_TIMESTAMP))"), &CanonicalType::Double),
+            Some(ServerDefaultIr::CurrentTimestamp)
+        );
+        assert_eq!(
+            parse_reflected_default(Some("('hello')"), &CanonicalType::Text),
+            Some(ServerDefaultIr::String {
+                value: "hello".to_string()
+            })
+        );
     }
 }

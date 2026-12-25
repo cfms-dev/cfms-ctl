@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -639,6 +639,41 @@ pub fn verify_archive_file(path: &Path) -> Result<ArchiveVerificationSummary> {
     })
 }
 
+#[derive(Deserialize)]
+struct AuditIdLine {
+    id: String,
+    logged_time: f64,
+}
+
+fn parse_archive_id_line(path: &Path, line_no: u64, raw_line: &str) -> Result<(String, f64)> {
+    let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(CfmsError::ArchiveIntegrity(format!(
+            "Archive '{}' contains an unexpected blank line at line {line_no}",
+            path.display()
+        )));
+    }
+    let parsed: AuditIdLine = serde_json::from_str(trimmed).map_err(|e| {
+        CfmsError::ArchiveIntegrity(format!(
+            "Archive '{}' line {line_no} is not a valid audit record: {e}",
+            path.display()
+        ))
+    })?;
+    if parsed.id.is_empty() {
+        return Err(CfmsError::ArchiveIntegrity(format!(
+            "Archive '{}' line {line_no} has invalid or empty `id`",
+            path.display()
+        )));
+    }
+    if !parsed.logged_time.is_finite() {
+        return Err(CfmsError::ArchiveIntegrity(format!(
+            "Archive '{}' line {line_no} has invalid `logged_time`",
+            path.display()
+        )));
+    }
+    Ok((parsed.id, parsed.logged_time))
+}
+
 /// Bounded-memory streaming batch reader returning verified audit `id` chunks from an archive file.
 pub struct ArchiveIdBatchReader {
     path: PathBuf,
@@ -683,11 +718,11 @@ impl ArchiveIdBatchReader {
                 break;
             }
             self.line_no = self.line_no.saturating_add(1);
-            let parsed =
-                parse_and_validate_archive_line(&self.path, self.line_no, &self.line_buf)?;
+            let (id, logged_time) =
+                parse_archive_id_line(&self.path, self.line_no, &self.line_buf)?;
             self.order
-                .observe(&self.path, self.line_no, parsed.logged_time, &parsed.id)?;
-            ids.push(parsed.id);
+                .observe(&self.path, self.line_no, logged_time, &id)?;
+            ids.push(id);
         }
         if ids.is_empty() {
             Ok(None)

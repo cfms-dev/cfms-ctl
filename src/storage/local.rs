@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::stream;
 use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
+use crate::core::atomic::ensure_safe_directory_chain;
 use crate::core::error::{CfmsError, Result};
 use crate::storage::{
     BoxFuture, RollbackOutcome, RollbackTracker, StagedStorageWriter, StorageBackend,
@@ -29,7 +30,7 @@ impl LocalFsStorage {
         Self { root }
     }
 
-    pub(crate) fn resolve_checked(&self, relative_path: &str) -> Result<PathBuf> {
+    fn resolve_checked(&self, relative_path: &str) -> Result<PathBuf> {
         let valid = validate_storage_relative_path(relative_path)?;
         let mut out = self.root.clone();
         for seg in valid.split('/') {
@@ -38,8 +39,24 @@ impl LocalFsStorage {
         Ok(out)
     }
 
+    fn ensure_parent_dir(&self, relative_path: &str, target: &Path) -> Result<PathBuf> {
+        let parent = target.parent().ok_or_else(|| {
+            CfmsError::ArchiveIntegrity(format!("Invalid storage target path '{relative_path}'"))
+        })?;
+        if !self.root.exists() {
+            std::fs::create_dir_all(&self.root)?;
+        }
+        let rel_parent = parent.strip_prefix(&self.root).map_err(|_| {
+            CfmsError::ArchiveIntegrity(format!(
+                "Storage target path '{relative_path}' escaped storage root"
+            ))
+        })?;
+        ensure_safe_directory_chain(&self.root, rel_parent)?;
+        Ok(parent.to_path_buf())
+    }
+
     /// Synchronous existence check used by unit tests and blocking filesystem helpers.
-    pub fn exists_sync(&self, relative_path: &str) -> Result<bool> {
+    pub(crate) fn exists_sync(&self, relative_path: &str) -> Result<bool> {
         let path = self.resolve_checked(relative_path)?;
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
@@ -73,13 +90,10 @@ impl LocalFsStorage {
                 "Target storage path already exists: '{relative_path}'"
             )));
         }
-        let parent = target.parent().ok_or_else(|| {
-            CfmsError::ArchiveIntegrity(format!("Invalid storage target path '{relative_path}'"))
-        })?;
-        std::fs::create_dir_all(parent)?;
+        let parent = self.ensure_parent_dir(relative_path, &target)?;
         let mut temp = tempfile::Builder::new()
             .prefix(".cfms-write-part-")
-            .tempfile_in(parent)?;
+            .tempfile_in(&parent)?;
         temp.write_all(data)?;
         temp.flush()?;
         temp.persist_noclobber(&target).map_err(|err| {
@@ -92,7 +106,7 @@ impl LocalFsStorage {
     }
 
     /// Synchronous removal helper that also prunes empty parent directories up to `self.root`.
-    pub fn remove_file_sync(&self, relative_path: &str) -> Result<()> {
+    pub(crate) fn remove_file_sync(&self, relative_path: &str) -> Result<()> {
         let target = self.resolve_checked(relative_path)?;
         match std::fs::remove_file(&target) {
             Ok(()) => {}
@@ -249,13 +263,12 @@ impl StorageBackend for LocalFsStorage {
 
             let (tx, rx) = mpsc::channel::<Result<Bytes>>(4);
             tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; LOCAL_READ_CHUNK_BYTES];
                 loop {
-                    let mut buf = BytesMut::zeroed(LOCAL_READ_CHUNK_BYTES);
                     match file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            buf.truncate(n);
-                            if tx.blocking_send(Ok(buf.freeze())).is_err() {
+                            if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
                                 break;
                             }
                         }
@@ -305,21 +318,17 @@ impl StorageBackend for LocalFsStorage {
             let target = storage.resolve_checked(&rel)?;
             let rel_err = rel.clone();
             let target_create = target.clone();
+            let storage_for_dir = storage.clone();
             let temp = tokio::task::spawn_blocking(move || -> Result<NamedTempFile> {
                 if std::fs::symlink_metadata(&target_create).is_ok() {
                     return Err(CfmsError::ArchiveIntegrity(format!(
                         "Target storage path already exists: '{rel_err}'"
                     )));
                 }
-                let parent = target_create.parent().ok_or_else(|| {
-                    CfmsError::ArchiveIntegrity(format!(
-                        "Invalid storage target path '{rel_err}'"
-                    ))
-                })?;
-                std::fs::create_dir_all(parent)?;
+                let parent = storage_for_dir.ensure_parent_dir(&rel_err, &target_create)?;
                 let temp = tempfile::Builder::new()
                     .prefix(".cfms-import-part-")
-                    .tempfile_in(parent)?;
+                    .tempfile_in(&parent)?;
                 Ok(temp)
             })
             .await
@@ -369,16 +378,11 @@ impl StorageBackend for LocalFsStorage {
                         "Target storage path already exists: '{dst_err}'"
                     )));
                 }
-                let parent = dst_path.parent().ok_or_else(|| {
-                    CfmsError::ArchiveIntegrity(format!(
-                        "Invalid storage target path '{dst_err}'"
-                    ))
-                })?;
-                std::fs::create_dir_all(parent)?;
+                let parent = storage.ensure_parent_dir(&dst_err, &dst_path)?;
                 let mut reader = File::open(&src_path)?;
                 let mut temp = tempfile::Builder::new()
                     .prefix(".cfms-copy-part-")
-                    .tempfile_in(parent)?;
+                    .tempfile_in(&parent)?;
                 let copied = std::io::copy(&mut reader, &mut temp)?;
                 temp.flush()?;
                 temp.persist_noclobber(&dst_path).map_err(|err| {
